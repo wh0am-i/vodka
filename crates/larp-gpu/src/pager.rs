@@ -345,6 +345,14 @@ impl Locked<'_> {
         // SAFETY: as above.
         unsafe { (self.0.used as *mut u64).write_volatile(v) }
     }
+    fn release_used(&self, bytes: u64) {
+        let used = self.used();
+        if bytes > used {
+            breach(format_args!("release of {bytes} bytes exceeds the {used} bytes charged"));
+        }
+        self.set_used(used.saturating_sub(bytes));
+    }
+
     fn budget(&self) -> u64 {
         // SAFETY: as above.
         unsafe { (self.0.budget as *const u64).read_volatile() }
@@ -757,18 +765,21 @@ impl State {
             breach(format_args!("{what}: {address:#x}+{bytes:#x} is no block handed out; nothing is given back"));
             return None;
         };
-        if b.kind != kind || (PAGE << b.order) < round64k(bytes) as usize {
+        // Buddy padding was never charged. Check the original size before
+        // rounding it to bytes, which can wrap for a malformed map.
+        let charged = u64::from(b.committed) * PAGE as u64;
+        if b.kind != kind || bytes.div_ceil(PAGE as u64) != u64::from(b.committed) {
             breach(format_args!(
                 "{what}: {address:#x}+{bytes:#x} does not match the block handed out there ({:?}, {:#x} bytes); \
                  nothing is given back",
                 b.kind,
-                PAGE << b.order
+                charged
             ));
             return None;
         }
         self.blocks.remove(&page);
         self.give(page, b.order as usize, b.committed);
-        self.counted = self.counted.saturating_sub(round64k(bytes));
+        self.counted = self.counted.saturating_sub(charged);
         // The buffers whose memory lies in it have their pieces released, and the
         // ray-tracing structures named in it end.
         crate::pieces::released(address, PAGE << b.order);
@@ -835,11 +846,10 @@ impl State {
     }
 
     /// Gives back `n` slots from `address` (the title's
-    /// `xmem_pager_free_small`): a page handed out as a one-page block
-    /// becomes a small page first, all of its slots handed out; a small page
-    /// emptied goes back, and takes 64 KiB from the title's count. Returns the
+    /// `xmem_pager_free_small`): a small page emptied goes back and takes
+    /// 64 KiB from the title's count. Returns the
     /// resulting contiguous free slot run on the touched small-page class.
-    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str) -> FreedSlots {
+    fn unslot(&mut self, t: &Locked, address: usize, n: u32, gpu: bool, what: &str) -> FreedSlots {
         let Some(page) = self.page_of(address) else {
             breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
             return FreedSlots::default();
@@ -851,24 +861,12 @@ impl State {
             ));
             return FreedSlots::default();
         }
-        if !self.small.contains_key(&page) {
-            match self.blocks.get(&page) {
-                Some(b) if b.order == 0 => {
-                    let gpu = b.kind == Kind::Gpu;
-                    self.blocks.remove(&page);
-                    // Its 64 KiB stay counted, as the small page's.
-                    self.set_small(page, Small { gpu, used: u16::MAX });
-                    add(MADE_SMALL, 1);
-                }
-                _ => {
-                    breach(format_args!(
-                        "{what}: {n} slots from {address:#x}, a page that is no small page; nothing is given back"
-                    ));
-                    return FreedSlots::default();
-                }
-            }
-        }
-        let mut s = self.small[&page];
+        let Some(mut s) = self.small.get(&page).copied().filter(|s| s.gpu == gpu) else {
+            breach(format_args!(
+                "{what}: {n} slots from {address:#x}, no small page of this class; nothing is given back"
+            ));
+            return FreedSlots::default();
+        };
         let mask = (((1u32 << n) - 1) as u16) << slot;
         if s.used & mask != mask {
             breach(format_args!(
@@ -890,7 +888,7 @@ impl State {
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
         self.give(page, 0, 1);
-        t.set_used(t.used().wrapping_sub(PAGE as u64));
+        t.release_used(PAGE as u64);
         self.counted = self.counted.saturating_sub(PAGE as u64);
         add(SMALL_EMPTIED, 1);
         // The title's pager unmaps it for both processors.
@@ -1239,10 +1237,10 @@ unsafe fn alloc_map_locked_inner(t: &Locked, st: &mut State, map: *mut u8) -> Re
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                let _ = st.unslot(t, at, slots_for(s), "a refused map's hand-out back");
+                let _ = st.unslot(t, at, slots_for(s), i >= virtuals, "a refused map's hand-out back");
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
-                let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
+                let _ = st.unblock(at, s, kind, "a refused map's hand-out back");
             }
         }
         t.set_used(t.used() - blocks);
@@ -1312,15 +1310,16 @@ pub unsafe fn free_map(map: *mut u8) {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
-            freed_slots.merge(st.unslot(&t, at, slots_for(size), "a map's small chunk"));
+            freed_slots.merge(st.unslot(&t, at, slots_for(size), gpu, "a map's small chunk"));
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
-        let bytes = round64k(size);
-        if st.unblock(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk").is_none() {
+        let kind = if gpu { Kind::Gpu } else { Kind::Cpu };
+        let Some(block) = st.unblock(at, size, kind, "a map's chunk") else {
             continue;
-        }
-        t.set_used(t.used().wrapping_sub(bytes));
+        };
+        let bytes = u64::from(block.committed) * PAGE as u64;
+        t.release_used(bytes);
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
             crate::texevents::unmapped(at, bytes as usize);
@@ -1338,6 +1337,9 @@ pub unsafe fn free_map(map: *mut u8) {
 /// slots' last page becomes a small page whose slots past them go back.
 /// Returns any resulting free slot run on the touched small-page class.
 fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> FreedSlots {
+    if kept == 0 {
+        return FreedSlots::default();
+    }
     add(TRIMS, 1);
     let keep = (u64::from(kept) << 12).wrapping_add(0xFFFF) & 0x1FFF_0000;
     let gone = (size.wrapping_add(4095) & !0xFFFF).wrapping_sub(keep);
@@ -1350,7 +1352,11 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> FreedSlo
             breach(format_args!("a trim of {at:#x}+{size:#x}, which is no block; nothing is given back"));
             return FreedSlots::default();
         };
-        if b.order != 0 || gone != 0 {
+        if b.kind != Kind::Cpu
+            || b.order != 0
+            || size.div_ceil(PAGE as u64) != u64::from(b.committed)
+            || kept > 16
+        {
             // The title's trim writer trims chunks of at most 64 KiB, which
             // are one page.
             breach(format_args!(
@@ -1360,8 +1366,12 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> FreedSlo
             ));
             return FreedSlots::default();
         }
-        if kept & 0xF != 0 {
-            return st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim");
+        if kept < 16 {
+            st.blocks.remove(&page);
+            // The trimmed block stays charged as a small CPU page.
+            st.set_small(page, Small { gpu: false, used: u16::MAX });
+            add(MADE_SMALL, 1);
+            return st.unslot(t, at + usize::from(kept) * SLOT, 16 - u32::from(kept), false, "a trim");
         }
         return FreedSlots::default();
     }
@@ -1377,7 +1387,7 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> FreedSlo
     }
     let n = slots_for(size);
     if u32::from(kept) < n {
-        return st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk");
+        return st.unslot(t, at + usize::from(kept) * SLOT, n - u32::from(kept), false, "a trim of a small chunk");
     }
     FreedSlots::default()
 }
@@ -1770,6 +1780,61 @@ mod tests {
             assert_eq!(map[3] as usize, cpu + SLOT);
             assert_eq!(map[6] as usize, gpu + SLOT);
             assert_eq!(t.used(), 2 * PAGE as u64);
+        });
+    }
+
+    #[test]
+    fn release_cannot_wrap_the_streaming_budget_counter() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        with_map_pool(4 * PAGE as u64, 4, |t, _| {
+            t.set_used(PAGE as u64 + 1);
+            t.release_used(PAGE as u64);
+            assert_eq!(t.used(), 1);
+            t.release_used(PAGE as u64);
+            assert_eq!(t.used(), 0);
+        });
+    }
+
+    #[test]
+    fn release_checks_committed_pages_instead_of_buddy_capacity() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let page = PAGE as u64;
+        with_map_pool(4 * page, 4, |_, st| {
+            // Three charged pages occupy a four-page buddy block.
+            let at = st.block(3 * page, Kind::Cpu).unwrap();
+            for bad in [4 * page, 2 * page, u64::MAX, 0] {
+                assert!(st.unblock(at, bad, Kind::Cpu, "wrong size").is_none());
+                assert_eq!(st.blocks.len(), 1);
+                assert_eq!(st.counted, 3 * page);
+            }
+            let block = st.unblock(at, 2 * page + 1, Kind::Cpu, "rounded size").unwrap();
+            assert_eq!(block.committed, 3);
+            assert!(st.blocks.is_empty());
+            assert_eq!(st.counted, 0);
+        });
+    }
+
+    #[test]
+    fn only_a_matching_trim_can_turn_a_block_into_a_small_page() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let page = PAGE as u64;
+        with_map_pool(4 * page, 4, |t, st| {
+            let at = st.block(page, Kind::Cpu).unwrap();
+            t.set_used(page);
+            st.unslot(t, at, 1, false, "small release");
+            trim(st, t, at, page, 0);
+            trim(st, t, at, 2 * page, 1);
+            assert!(st.small.is_empty());
+            assert_eq!(st.blocks.len(), 1);
+
+            trim(st, t, at, page, 2);
+            let index = st.page_of(at).unwrap();
+            assert_eq!(st.small[&index].used, 3);
+            st.unslot(t, at, 2, true, "GPU release");
+            assert_eq!(st.small[&index].used, 3);
+            st.unslot(t, at, 2, false, "CPU release");
+            assert!(st.small.is_empty());
+            assert_eq!(t.used(), 0);
         });
     }
 
