@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use larp_pipeline::{Cache, Converter};
+use larp_pipeline::{Cache, CacheKey};
 use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
@@ -425,32 +425,6 @@ fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<Hos
     }
 }
 
-/// The cache entry's converter: the build, host wave mode, diagnostics mark,
-/// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
-struct Translate<F> {
-    /// The converter's name: the translation or its quad mask variant.
-    id: &'static str,
-    translate: F,
-    ran: AtomicBool,
-}
-
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
-    fn id(&self) -> &'static str {
-        self.id
-    }
-    fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
-    }
-    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
-        let _zone = larp_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
-    }
-}
-
 /// The key's bytes before the container: the build, the host wave mode, the
 /// diagnostics mark and the rules.
 const KEYED: usize = 32 + 1 + 1 + 32;
@@ -473,34 +447,34 @@ fn cached(
 ) -> Result<HostShader, String> {
     let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
-    let converter = Translate {
-        id,
-        translate,
-        ran: AtomicBool::new(false),
-    };
-    for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        let read = {
-            let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
-        };
-        if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
-                (&MISSES, "translated and cached")
-            } else {
-                (&HITS, "from the cache")
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
-            return Ok(shader);
+    // Version 2 distinguishes translations for 32-lane hosts.
+    let key = CacheKey::for_version(id, 2, &input);
+    let path = cache.path_for(&key);
+    {
+        let _zone = larp_tracy::zone!("shader cache: read");
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Some(shader) = decode(&bytes) {
+                HITS.fetch_add(1, Ordering::Relaxed);
+                return Ok(shader);
+            }
+            // Another process can publish a valid entry after this read.
+            // Leave the existing path alone until a whole replacement is ready.
+            tracing::debug!("shader cache: invalid entry, translating again");
         }
-        tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
-        let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    // Do not round-trip through disk. A transient write failure would otherwise
+    // permanently poison this shader's OnceLock, dropping every dependent draw.
+    let shader = translate(container)?;
+    let bytes = {
+        let _zone = larp_tracy::zone!("shader cache: encode");
+        encode(&shader)
+    };
+    if let Err(error) = cache.store(&key, &bytes) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(%error, "shader cache unavailable, keeping translation in memory"));
+    }
+    Ok(shader)
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -720,6 +694,50 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_disk_write_keeps_the_successful_translation() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-shader-cache-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let cache = Cache::open(&dir).unwrap();
+        let build = [1; 32];
+        let rules = [2; 32];
+        let container = b"synthetic input";
+        let id = "shader.dxil";
+        let input = [&build[..], &[0, 0], &rules[..], &container[..]].concat();
+        let path = cache.path_for(&CacheKey::for_version(id, 2, &input));
+        let parent = path.parent().unwrap();
+        std::fs::write(parent, b"blocks creation of the cache shard").unwrap();
+
+        let calls = AtomicU64::new(0);
+        let result = cached(&cache, id, &build, false, false, &rules, container, |input| {
+            assert_eq!(input, container);
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(HostShader {
+                stage: HwStage::Cs,
+                dxil: b"synthetic output".to_vec(),
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+            })
+        });
+        let obstruction = std::fs::read(parent).unwrap();
+        std::fs::remove_file(parent).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(result.unwrap().dxil, b"synthetic output");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(obstruction, b"blocks creation of the cache shard");
+    }
 
     #[test]
     fn only_a_stripped_program_gets_a_key_of_its_own() {
