@@ -1049,36 +1049,59 @@ const VIEW_MOST: usize = 64 * PAGE;
 /// of a process's views: 0.3 to 0.4 ms a call with 50,000 of them,
 /// in two runs). The caller's change of mapping holds the neighbours
 /// too ([`joins`]).
-fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slice: Slice) -> bool {
+fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, slice: Slice) -> bool {
     let fresh = (base, base + len);
-    let mut joined = 0;
-    if let Some((&at, (size, s))) = physical.views.range(..base).next_back()
+    let left = if let Some((&at, (size, s))) = physical.views.range(..base).next_back()
         && at + size == base
         && size + len <= VIEW_MOST
         && Arc::ptr_eq(&s.section, &slice.section)
         && s.index + size / PAGE == slice.index
+        && let Some((size, s)) = lift(physical, at)
     {
-        let (size, s) = (*size, s.clone());
-        lift(physical, at);
-        (base, len, slice) = (at, len + size, s);
-        joined += 1;
-    }
-    if let Some((size, s)) = physical.views.get(&(base + len))
-        && size + len <= VIEW_MOST
-        && Arc::ptr_eq(&s.section, &slice.section)
-        && s.index == slice.index + len / PAGE
-    {
-        let size = *size;
-        lift(physical, base + len);
+        base = at;
         len += size;
-        joined += 1;
-    }
-    if joined > 0 {
+        Some((at, size, s))
+    } else {
+        None
+    };
+    let joined_slice = left.as_ref().map_or(&slice, |(_, _, s)| s);
+    let end = base + len;
+    let right = if let Some((size, s)) = physical.views.get(&end)
+        && size + len <= VIEW_MOST
+        && Arc::ptr_eq(&s.section, &joined_slice.section)
+        && s.index == joined_slice.index + len / PAGE
+        && let Some((size, s)) = lift(physical, end)
+    {
+        len += size;
+        Some((end, size, s))
+    } else {
+        None
+    };
+    let joined = usize::from(left.is_some()) + usize::from(right.is_some());
+    if joined != 0 {
         larp_gpu::title_memory_view_short(larp_gpu::ViewShort::Joined, joined);
-        // One placeholder under the view to be: `map` then maps at once.
+        // Try extending the views in one operation. The normal page-by-page
+        // fallback could expose part of the request before the neighbours return.
         join(physical, base, len);
+        if map_view(physical, base, len, joined_slice.clone(), fresh).is_ok() {
+            return true;
+        }
+        let mut restored = true;
+        for (at, size, s) in [left, right].into_iter().flatten() {
+            if !map(physical, at, size, s, (at, at)) {
+                restored = false;
+                tracing::warn!(
+                    address = format_args!("{at:#x}"),
+                    size,
+                    "physical pages: could not restore lifted neighbour view after mapping failure"
+                );
+            }
+        }
+        if !restored {
+            return false;
+        }
     }
-    map(physical, base, len, slice, fresh)
+    map(physical, fresh.0, fresh.1 - fresh.0, slice, fresh)
 }
 
 /// The bytes a mapping of `[from, to)` changes with the neighbours
@@ -1104,19 +1127,24 @@ fn joins(physical: &Physical, from: usize, to: usize) -> (usize, usize) {
 /// of a longer one: what it shows does not change, and the GPU side is
 /// told so (`larp_gpu::title_memory_view_again`: as for what stays of a
 /// view `unmap` cuts).
-fn lift(physical: &mut Physical, at: usize) {
-    let Some((size, _)) = physical.views.remove(&at) else {
-        return;
-    };
+fn lift(physical: &mut Physical, at: usize) -> Option<(usize, Slice)> {
+    let (size, slice) = physical.views.get(&at)?;
+    let size = *size;
     larp_gpu::title_memory_view_again(at, size);
     // SAFETY: a view we mapped; it becomes a placeholder again.
     let unmapped = larp_gpu::mapping_call(true, || unsafe {
         UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, MEM_PRESERVE_PLACEHOLDER)
     });
-    if unmapped != 0 {
-        physical.placeholders.one(at, size);
+    if unmapped == 0 {
+        // The prior view still owns this range. Publish it again after the
+        // guard invalidation above and leave the view in the mapping table.
+        larp_gpu::title_memory_view(at, size, slice.section.0 as usize, (slice.index * PAGE) as u64);
+        return None;
     }
+    physical.placeholders.one(at, size);
+    let lifted = physical.views.remove(&at);
     larp_gpu::title_memory_view_call(false, size / PAGE, physical.views.len());
+    lifted
 }
 
 /// Joins the placeholders `[base, base + len)` lies over into one of
@@ -1179,6 +1207,28 @@ fn join_split(physical: &mut Physical, base: usize, len: usize, spared: [bool; 2
 /// view cut, a neighbour joined), and the GPU side is told nothing of it
 /// but the view.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (usize, usize)) -> bool {
+    let Err(slice) = map_view(physical, base, len, slice, fresh) else {
+        return true;
+    };
+    // One view per page when Windows cannot replace the whole range at once.
+    if len > PAGE {
+        larp_gpu::title_memory_view_short(larp_gpu::ViewShort::Placeholders, len / PAGE);
+        return (0..len / PAGE).all(|k| {
+            let slice = Slice { index: slice.index + k, section: slice.section.clone() };
+            map(physical, base + k * PAGE, PAGE, slice, fresh)
+        });
+    }
+    tracing::warn!(
+        address = format_args!("{base:#x}"),
+        len,
+        error = %std::io::Error::last_os_error(),
+        "physical pages: mapping failed"
+    );
+    false
+}
+
+/// Maps a single view, returning the section slice to the caller on failure.
+fn map_view(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (usize, usize)) -> Result<(), Slice> {
     // SAFETY: maps the section in place of the placeholder that is exactly
     // the range; changes nothing where there is none.
     // (Timed with larp_gpu's memory-map calls in diagnostics builds.)
@@ -1231,22 +1281,8 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     if view.Value as usize != base && len > PAGE && join(physical, base, len) {
         view = replace();
     }
-    // Still not: page by page, each inside the placeholder that holds it.
-    if view.Value as usize != base && len > PAGE {
-        larp_gpu::title_memory_view_short(larp_gpu::ViewShort::Placeholders, len / PAGE);
-        return (0..len / PAGE).all(|k| {
-            let slice = Slice { index: slice.index + k, section: slice.section.clone() };
-            map(physical, base + k * PAGE, PAGE, slice, fresh)
-        });
-    }
     if view.Value as usize != base {
-        tracing::warn!(
-            address = format_args!("{base:#x}"),
-            len,
-            error = %std::io::Error::last_os_error(),
-            "physical pages: mapping failed"
-        );
-        return false;
+        return Err(slice);
     }
     // A view now: no placeholder there.
     physical.placeholders.forget(base, len);
@@ -1255,7 +1291,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
         if unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) } != 0 {
             physical.placeholders.one(base, len);
         }
-        return false;
+        return Err(slice);
     }
     // New contents, read-write: the GPU side's copies no longer guard it.
     let (from, to) = (fresh.0.clamp(base, base + len), fresh.1.clamp(base, base + len));
@@ -1267,7 +1303,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     larp_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
     physical.views.insert(base, (len, slice));
     larp_gpu::title_memory_view_call(true, len / PAGE, physical.views.len());
-    true
+    Ok(())
 }
 
 /// Commits the section pages a view shows, `slice` and those after it (once
@@ -1670,6 +1706,68 @@ mod placeholder_tests {
         assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
         known.one(6 * PAGE, PAGE);
         assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
+    }
+
+    #[test]
+    fn failed_map_joined_restores_lifted_neighbour_view() {
+        let base = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+
+        // One-page section: page 0 maps cleanly, while trying to join page 1
+        // (index 1, past section end) lifts page 0 and then fails `map`.
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_COMMIT,
+                0,
+                PAGE as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!handle.is_null());
+        let section = Arc::new(Section(
+            handle,
+            vec![std::sync::atomic::AtomicU64::new(1)].into(),
+            PAGE,
+            Mutex::new(Places::default()),
+            true,
+        ));
+        let mut physical = Physical::default();
+        physical.placeholders.one(base, 2 * PAGE);
+
+        assert!(map(
+            &mut physical,
+            base,
+            PAGE,
+            Slice { section: Arc::clone(&section), index: 0 },
+            (base, base + PAGE),
+        ));
+        unsafe { (base as *mut u32).write(0xCAFE_BABE) };
+
+        assert!(!map_joined(
+            &mut physical,
+            base + PAGE,
+            PAGE,
+            Slice { section: Arc::clone(&section), index: 1 },
+        ));
+        assert!(physical.views.contains_key(&base), "neighbour view must be restored");
+        assert_eq!(unsafe { (base as *const u32).read() }, 0xCAFE_BABE);
+
+        // Clean up the mapped view and reservation.
+        assert!(lift(&mut physical, base).is_some());
+        join(&mut physical, base, 2 * PAGE);
+        assert_ne!(unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) }, 0);
     }
 }
 
