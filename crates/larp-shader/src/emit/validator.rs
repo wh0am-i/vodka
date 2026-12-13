@@ -274,7 +274,35 @@ unsafe fn error_text(ptr: *const u8, len: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Validator, error_text};
+    use super::{ComObject, Object, Validator, error_text};
+
+    #[test]
+    fn releases_an_owned_interface_returned_with_a_failure() {
+        #[repr(C)]
+        struct Interface {
+            vtable: *const usize,
+            releases: u32,
+        }
+
+        unsafe extern "system" fn release(object: Object) -> u32 {
+            // SAFETY: the fixture passes a live Interface pointer as its COM object.
+            let interface = unsafe { &mut *object.cast::<Interface>() };
+            interface.releases += 1;
+            0
+        }
+
+        let vtable = [0, 0, release as *const () as usize];
+        let mut interface = Interface {
+            vtable: vtable.as_ptr(),
+            releases: 0,
+        };
+        let failed = -1;
+        // SAFETY: the fixture supplies one owned reference with a live vtable and Release slot.
+        let object = unsafe { ComObject::from_out((&raw mut interface).cast()) }
+            .filter(|_| failed >= 0);
+        assert!(object.is_none());
+        assert_eq!(interface.releases, 1);
+    }
 
     #[test]
     fn error_text_handles_empty_and_null_buffers() {
