@@ -578,7 +578,6 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
         buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
-    let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
     // SAFETY: an open list of ours and live buffers.
     unsafe {
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -587,7 +586,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
             SourceAccelerationStructureData: 0,
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
-        l4.BuildRaytracingAccelerationStructure(&desc, None);
+        list.list7.BuildRaytracingAccelerationStructure(&desc, None);
     }
     list.note_gpu_work();
     list.keep(&scratch);
@@ -3398,10 +3397,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     }
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
-        let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
-            discard_previous(dest, previous.as_ref());
-            return;
-        };
+        let l4: &ID3D12GraphicsCommandList4 = &l.list7;
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
         let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
@@ -4467,7 +4463,7 @@ impl<const N: usize> LastDecode<N> {
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
-    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    let l4: &ID3D12GraphicsCommandList4 = &l.list7;
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
