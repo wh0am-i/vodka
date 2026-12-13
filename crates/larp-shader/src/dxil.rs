@@ -13,6 +13,8 @@ use crate::ShaderError;
 use crate::dxbc::u32_at;
 
 const LLVM_BITCODE_MAGIC: [u8; 4] = [0x42, 0x43, 0xC0, 0xDE];
+const BITCODE_HEADER_OFFSET: usize = 8;
+const PROGRAM_HEADER_SIZE: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShaderKind {
@@ -87,7 +89,7 @@ impl<'a> DxilProgram<'a> {
         let version = u32_at(part, 0)?;
         let size = (u32_at(part, 4)? as usize)
             .checked_mul(4)
-            .filter(|&s| s <= part.len() && s >= 24)
+            .filter(|&s| s <= part.len() && s >= PROGRAM_HEADER_SIZE)
             .ok_or(ShaderError::Malformed(
                 "program size disagrees with part size",
             ))?;
@@ -96,25 +98,27 @@ impl<'a> DxilProgram<'a> {
             return Err(ShaderError::Malformed("missing DXIL magic"));
         }
         let dxil_version = u32_at(part, 12)?;
-        let offset = u32_at(part, 16)?;
+        let offset = u32_at(part, 16)? as usize;
         let len = u32_at(part, 20)? as usize;
-        let start = 8 + offset as usize;
-        let bitcode = part
-            .get(start..start + len)
+        let prefix_len = offset
+            .checked_sub(PROGRAM_HEADER_SIZE - BITCODE_HEADER_OFFSET)
+            .ok_or(ShaderError::Malformed("bitcode offset too small"))?;
+        let (prefix, payload) = part[PROGRAM_HEADER_SIZE..]
+            .split_at_checked(prefix_len)
+            .ok_or(ShaderError::Malformed("bitcode out of bounds"))?;
+        let (bitcode, trailer) = payload
+            .split_at_checked(len)
             .ok_or(ShaderError::Malformed("bitcode out of bounds"))?;
         if bitcode.get(0..4) != Some(&LLVM_BITCODE_MAGIC) {
             return Err(ShaderError::Malformed("bitcode lacks LLVM magic"));
         }
-        let prefix = part
-            .get(24..start)
-            .ok_or(ShaderError::Malformed("bitcode offset too small"))?;
         Ok(DxilProgram {
             kind: ShaderKind::from_raw((version >> 16) as u16),
             shader_model: (((version >> 4) & 0xF) as u8, (version & 0xF) as u8),
             dxil_version,
             bitcode,
             prefix,
-            trailer: &part[start + len..],
+            trailer,
         })
     }
 
@@ -128,5 +132,89 @@ impl<'a> DxilProgram<'a> {
             xdat: self.prefix.starts_with(b"XDAT"),
             xbop: self.trailer.windows(4).any(|w| w == b"xbop"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DxilProgram, ShaderKind, XboxExtras};
+    use crate::ShaderError;
+
+    fn program(offset: u32, bitcode: &[u8], trailer: &[u8]) -> Vec<u8> {
+        let start = super::BITCODE_HEADER_OFFSET + offset as usize;
+        let mut part = vec![0; start + bitcode.len() + trailer.len()];
+        assert_eq!(part.len() % 4, 0);
+        part[0..4].copy_from_slice(&((5 << 16) | (6 << 4) | 6u32).to_le_bytes());
+        let size = (part.len() / 4) as u32;
+        part[4..8].copy_from_slice(&size.to_le_bytes());
+        part[8..12].copy_from_slice(b"DXIL");
+        part[12..16].copy_from_slice(&1u32.to_le_bytes());
+        part[16..20].copy_from_slice(&offset.to_le_bytes());
+        part[20..24].copy_from_slice(&(bitcode.len() as u32).to_le_bytes());
+        part[start..start + bitcode.len()].copy_from_slice(bitcode);
+        part[start + bitcode.len()..].copy_from_slice(trailer);
+        part
+    }
+
+    #[test]
+    fn parses_standard_dxil_header_and_bitcode() {
+        let bytes = program(16, b"BC\xC0\xDE", &[]);
+        let parsed = DxilProgram::parse(&bytes).unwrap();
+        assert_eq!(parsed.kind, ShaderKind::Compute);
+        assert_eq!(parsed.shader_model, (6, 6));
+        assert_eq!(parsed.dxil_version, 1);
+        assert_eq!(parsed.bitcode, b"BC\xC0\xDE");
+        assert!(parsed.is_standard_layout());
+        assert_eq!(parsed.xbox_extras(), XboxExtras::default());
+    }
+
+    #[test]
+    fn identifies_xbox_prefix_and_trailer_around_bitcode() {
+        let mut part = program(20, b"BC\xC0\xDE", b"xbop");
+        part[24..28].copy_from_slice(b"XDAT");
+        let parsed = DxilProgram::parse(&part).unwrap();
+        assert_eq!(parsed.prefix, b"XDAT");
+        assert_eq!(parsed.trailer, b"xbop");
+        assert!(parsed.xbox_extras().xdat);
+        assert!(parsed.xbox_extras().xbop);
+        assert!(!parsed.is_standard_layout());
+    }
+
+    #[test]
+    fn rejects_bitcode_outside_the_program_data() {
+        let mut part = program(16, b"BC\xC0\xDE", &[]);
+        assert!(DxilProgram::parse(&part[..23]).is_err());
+
+        for (offset, error) in [
+            (15u32, "bitcode offset too small"),
+            (u32::MAX, "bitcode out of bounds"),
+        ] {
+            part[16..20].copy_from_slice(&offset.to_le_bytes());
+            assert!(matches!(
+                DxilProgram::parse(&part),
+                Err(ShaderError::Malformed(reason)) if reason == error
+            ));
+        }
+
+        part[16..20].copy_from_slice(&16u32.to_le_bytes());
+        part[20..24].copy_from_slice(&5u32.to_le_bytes());
+        assert!(matches!(
+            DxilProgram::parse(&part),
+            Err(ShaderError::Malformed("bitcode out of bounds"))
+        ));
+    }
+
+    #[test]
+    fn rejects_missing_program_or_bitcode_magic() {
+        let mut part = program(16, b"nope", &[]);
+        assert!(matches!(
+            DxilProgram::parse(&part),
+            Err(ShaderError::Malformed("bitcode lacks LLVM magic"))
+        ));
+        part[8..12].copy_from_slice(b"NOPE");
+        assert!(matches!(
+            DxilProgram::parse(&part),
+            Err(ShaderError::Malformed("missing DXIL magic"))
+        ));
     }
 }
