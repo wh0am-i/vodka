@@ -2,13 +2,20 @@
 //! batch. Translated shaders do not need it: they carry the
 //! container hash we compute (`container::hash`).
 //!
-//! The DLL is found at `LARP_DXIL` if set, else the newest Windows SDK's
-//! `bin\<version>\x64\dxil.dll`, else wherever `LoadLibrary` finds it.
+//! The DLL is found at the absolute path in `LARP_DXIL` if set, then in
+//! the newest Windows SDK's `bin\<version>\x64`, the executable directory,
+//! or System32.
 
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::ptr::NonNull;
 
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 
 type Hresult = i32;
 
@@ -41,10 +48,33 @@ unsafe fn method<F: Copy>(obj: Object, slot: usize) -> F {
     unsafe { std::mem::transmute_copy(&*(*obj).add(slot)) }
 }
 
-unsafe fn release(obj: Object) {
-    if !obj.is_null() {
-        // SAFETY: slot 2 of every COM interface is Release.
-        unsafe { method::<unsafe extern "system" fn(Object) -> u32>(obj, 2)(obj) };
+struct Module(HMODULE);
+
+impl Drop for Module {
+    fn drop(&mut self) {
+        // SAFETY: this owns a successful LoadLibraryExW reference.
+        unsafe { FreeLibrary(self.0) };
+    }
+}
+
+struct ComObject(NonNull<*const usize>);
+
+impl ComObject {
+    /// Takes ownership of a non-null COM output reference.
+    unsafe fn from_out(object: Object) -> Option<Self> {
+        NonNull::new(object).map(Self)
+    }
+
+    fn as_ptr(&self) -> Object {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for ComObject {
+    fn drop(&mut self) {
+        let object = self.as_ptr();
+        // SAFETY: slot 2 of every COM interface is Release. We own one reference.
+        unsafe { method::<unsafe extern "system" fn(Object) -> u32>(object, 2)(object) };
     }
 }
 
@@ -109,7 +139,9 @@ static BLOB_VTABLE: BlobVtable = BlobVtable {
 };
 
 pub struct Validator {
-    object: Object,
+    // Fields drop in declaration order. Release the COM object before unloading its code.
+    object: ComObject,
+    _module: Module,
 }
 
 // SAFETY: the validator object is free-threaded (DXC's validator has no
@@ -133,30 +165,47 @@ impl Validator {
         versions.pop()
     }
 
-    /// Loads `path`'s validator (or `dxil.dll` from the DLL search path).
+    /// Loads an explicitly selected validator or searches the executable directory and System32.
     pub fn load(path: Option<&std::path::Path>) -> Result<Self, String> {
-        let name: Vec<u16> = path
-            .map_or_else(|| "dxil.dll".into(), |p| p.as_os_str().to_owned())
-            .to_string_lossy()
-            .encode_utf16()
-            .chain([0])
-            .collect();
+        let (mut name, search): (Vec<u16>, _) = if let Some(path) = path {
+            if !path.is_absolute() {
+                return Err("LARP_DXIL must select a validator by absolute path".into());
+            }
+            (
+                path.as_os_str().encode_wide().collect(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        } else {
+            (
+                "dxil.dll".encode_utf16().collect(),
+                LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if name.contains(&0) {
+            return Err("DXIL validator path contains an embedded NUL".into());
+        }
+        name.push(0);
         // SAFETY: plain Win32 calls with a NUL-terminated name.
         unsafe {
-            let module = LoadLibraryW(name.as_ptr());
+            let module = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), search);
             if module.is_null() {
-                return Err(format!("cannot load {}", String::from_utf16_lossy(&name)));
+                return Err(format!(
+                    "cannot load {}",
+                    String::from_utf16_lossy(&name[..name.len() - 1])
+                ));
             }
-            let create = GetProcAddress(module, c"DxcCreateInstance".as_ptr().cast())
+            let module = Module(module);
+            let create = GetProcAddress(module.0, c"DxcCreateInstance".as_ptr().cast())
                 .ok_or("dxil.dll lacks DxcCreateInstance")?;
             let create: CreateInstance = std::mem::transmute(create);
             let mut object = std::ptr::null_mut();
             let hr = create(&CLSID_DXC_VALIDATOR, &IID_IDXC_VALIDATOR, &mut object);
-            if hr < 0 || object.is_null() {
-                return Err(format!("DxcCreateInstance(validator) failed: {hr:#x}"));
-            }
+            let object = ComObject::from_out(object.cast())
+                .filter(|_| hr >= 0)
+                .ok_or_else(|| format!("DxcCreateInstance(validator) failed: {hr:#x}"))?;
             Ok(Validator {
-                object: object.cast(),
+                object,
+                _module: module,
             })
         }
     }
@@ -173,49 +222,77 @@ impl Validator {
         // IDxcOperationResult GetStatus (3) and GetErrorBuffer (5), and
         // IDxcBlob GetBufferPointer (3) / GetBufferSize (4).
         unsafe {
+            let object = self.object.as_ptr();
             let mut result: Object = std::ptr::null_mut();
-            let validate: unsafe extern "system" fn(
-                Object,
-                *mut Blob,
-                u32,
-                *mut Object,
-            ) -> Hresult = method(self.object, 3);
-            let hr = validate(self.object, &mut blob, IN_PLACE_EDIT, &mut result);
-            if hr < 0 || result.is_null() {
-                return Err(format!("Validate failed: {hr:#x}"));
-            }
+            let validate: unsafe extern "system" fn(Object, *mut Blob, u32, *mut Object) -> Hresult =
+                method(object, 3);
+            let hr = validate(object, &mut blob, IN_PLACE_EDIT, &mut result);
+            let result = ComObject::from_out(result)
+                .filter(|_| hr >= 0)
+                .ok_or_else(|| format!("Validate failed: {hr:#x}"))?;
             let mut status = 0;
             let get_status: unsafe extern "system" fn(Object, *mut Hresult) -> Hresult =
-                method(result, 3);
-            get_status(result, &mut status);
-            let mut text = String::new();
-            if status < 0 {
-                let mut errors: Object = std::ptr::null_mut();
-                let get_errors: unsafe extern "system" fn(Object, *mut Object) -> Hresult =
-                    method(result, 5);
-                if get_errors(result, &mut errors) >= 0 && !errors.is_null() {
-                    let ptr: unsafe extern "system" fn(Object) -> *const u8 = method(errors, 3);
-                    let len: unsafe extern "system" fn(Object) -> usize = method(errors, 4);
-                    let bytes = std::slice::from_raw_parts(ptr(errors), len(errors));
-                    text = String::from_utf8_lossy(bytes)
-                        .trim_end_matches('\0')
-                        .trim()
-                        .into();
-                    release(errors);
-                }
-                if text.is_empty() {
-                    text = format!("rejected ({status:#x})");
+                method(result.as_ptr(), 3);
+            let status_hr = get_status(result.as_ptr(), &mut status);
+            if status_hr < 0 {
+                return Err(format!("GetStatus failed: {status_hr:#x}"));
+            }
+            if status >= 0 {
+                return Ok(());
+            }
+
+            let get_errors: unsafe extern "system" fn(Object, *mut Object) -> Hresult =
+                method(result.as_ptr(), 5);
+            let mut errors: Object = std::ptr::null_mut();
+            let hr = get_errors(result.as_ptr(), &mut errors);
+            if let Some(errors) = ComObject::from_out(errors).filter(|_| hr >= 0) {
+                let errors = errors.as_ptr();
+                let ptr: unsafe extern "system" fn(Object) -> *const u8 = method(errors, 3);
+                let len: unsafe extern "system" fn(Object) -> usize = method(errors, 4);
+                let text = error_text(ptr(errors), len(errors));
+                if !text.is_empty() {
+                    return Err(text);
                 }
             }
-            release(result);
-            if status < 0 { Err(text) } else { Ok(()) }
+            Err(format!("rejected ({status:#x})"))
         }
     }
 }
 
-impl Drop for Validator {
-    fn drop(&mut self) {
-        // SAFETY: we own one reference.
-        unsafe { release(self.object) };
+/// The caller must keep a non-null, nonempty buffer of this length alive until it is copied.
+unsafe fn error_text(ptr: *const u8, len: usize) -> String {
+    if ptr.is_null() || len == 0 || len > isize::MAX as usize {
+        return String::new();
+    }
+    // SAFETY: the caller supplies the buffer of a still-owned IDxcBlob reference.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    String::from_utf8_lossy(bytes)
+        .trim_end_matches('\0')
+        .trim()
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Validator, error_text};
+
+    #[test]
+    fn error_text_handles_empty_and_null_buffers() {
+        let message = b" validator error \0";
+        // SAFETY: only the supplied message has a non-null pointer and valid nonzero length.
+        unsafe {
+            assert_eq!(error_text(std::ptr::null(), 0), "");
+            assert_eq!(error_text(std::ptr::null(), 4), "");
+            assert_eq!(error_text(message.as_ptr(), message.len()), "validator error");
+        }
+    }
+
+    #[test]
+    fn rejects_a_relative_validator_path_before_loading() {
+        let result = Validator::load(Some(std::path::Path::new("dxil.dll")));
+        assert_eq!(
+            result.err().as_deref(),
+            Some("LARP_DXIL must select a validator by absolute path")
+        );
     }
 }
