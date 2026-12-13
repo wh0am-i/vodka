@@ -1276,7 +1276,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else {
         bump(p);
-        until_made(p, left);
+        until_made(p, started, left);
     }
     let waited = started.elapsed().min(left);
     {
@@ -1307,17 +1307,21 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
 static KEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
-/// Waits until `p` is made or `left` has passed.
-fn until_made(p: &Pending, left: Duration) {
-    if p.made.get().is_some() {
+fn remaining_wait(allowance: Duration, elapsed: Duration) -> Duration {
+    allowance.saturating_sub(elapsed)
+}
+
+/// Waits until `p` is made or its allowance, including time spent claiming
+/// or promoting it in the queue since `started`, is exhausted.
+fn until_made(p: &Pending, started: Instant, allowance: Duration) {
+    if p.made.get().is_some() || remaining_wait(allowance, started.elapsed()).is_zero() {
         return;
     }
-    let started = Instant::now();
     let _waiter = DoneWaiter::enter();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
+        let rest = remaining_wait(allowance, started.elapsed());
         if rest.is_zero() {
             break;
         }
@@ -1694,7 +1698,7 @@ fn wait(p: &Pending, frame: u64) {
     if !p.computes() && claim(p) {
         make_here(p);
     } else {
-        until_made(p, left);
+        until_made(p, started, left);
     }
     let waited = started.elapsed().min(left);
     {
@@ -2869,6 +2873,15 @@ mod tests {
         assert!(queue.compiling.is_empty());
     }
 
+
+    #[test]
+    fn pipeline_wait_charges_queue_delay_once_and_saturates() {
+        let milliseconds = Duration::from_millis;
+        assert_eq!(remaining_wait(milliseconds(12), Duration::ZERO), milliseconds(12));
+        assert_eq!(remaining_wait(milliseconds(12), milliseconds(7)), milliseconds(5));
+        assert_eq!(remaining_wait(milliseconds(12), milliseconds(12)), Duration::ZERO);
+        assert_eq!(remaining_wait(milliseconds(12), milliseconds(18)), Duration::ZERO);
+    }
 
     #[test]
     fn worker_counts_fit_the_free_ram_at_the_start() {
