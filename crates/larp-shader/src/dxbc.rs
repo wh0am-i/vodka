@@ -86,18 +86,24 @@ impl<'a> Container<'a> {
         if count > MAX_PARTS {
             return Err(ShaderError::Malformed("implausible part count"));
         }
+        let table_end = HEADER_SIZE + count * size_of::<u32>();
+        let table = data
+            .get(HEADER_SIZE..table_end)
+            .ok_or(ShaderError::Malformed("part table out of bounds"))?;
         let mut parts = Vec::with_capacity(count);
-        for i in 0..count {
-            let offset = u32_at(data, HEADER_SIZE + 4 * i)? as usize;
-            let fourcc = FourCC(
-                data.get(offset..offset + 4)
-                    .ok_or(ShaderError::Malformed("part header out of bounds"))?
-                    .try_into()
-                    .expect("4 bytes"),
-            );
-            let size = u32_at(data, offset + 4)? as usize;
-            let body = data
-                .get(offset + 8..offset + 8 + size)
+        for entry in table.chunks_exact(size_of::<u32>()) {
+            let offset = u32::from_le_bytes(entry.try_into().expect("4 bytes")) as usize;
+            if offset < table_end {
+                return Err(ShaderError::Malformed("part overlaps container header"));
+            }
+            let (header, rest) = data
+                .get(offset..)
+                .and_then(|part| part.split_at_checked(8))
+                .ok_or(ShaderError::Malformed("part header out of bounds"))?;
+            let fourcc = FourCC(header[..4].try_into().expect("4 bytes"));
+            let size = u32_at(header, 4)? as usize;
+            let body = rest
+                .get(..size)
                 .ok_or(ShaderError::Malformed("part data out of bounds"))?;
             parts.push(Part {
                 fourcc,
@@ -135,4 +141,62 @@ pub(crate) fn u64_at(data: &[u8], at: usize) -> Result<u64, ShaderError> {
     data.get(at..at + 8)
         .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
         .ok_or(ShaderError::Malformed("truncated"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Container, FourCC, HEADER_SIZE};
+    use crate::ShaderError;
+
+    const PART_OFFSET: usize = HEADER_SIZE + 4;
+
+    fn fixture() -> [u8; PART_OFFSET + 12] {
+        let mut data = [0; PART_OFFSET + 12];
+        let len = data.len() as u32;
+        data[..4].copy_from_slice(b"DXBC");
+        data[0x18..0x1c].copy_from_slice(&len.to_le_bytes());
+        data[0x1c..0x20].copy_from_slice(&1u32.to_le_bytes());
+        data[HEADER_SIZE..PART_OFFSET].copy_from_slice(&(PART_OFFSET as u32).to_le_bytes());
+        data[PART_OFFSET..PART_OFFSET + 4].copy_from_slice(b"DXIL");
+        data[PART_OFFSET + 4..PART_OFFSET + 8].copy_from_slice(&4u32.to_le_bytes());
+        data[PART_OFFSET + 8..].copy_from_slice(b"test");
+        data
+    }
+
+    #[test]
+    fn parses_a_part_after_the_offset_table() {
+        let data = fixture();
+        let parsed = Container::parse(&data).unwrap();
+        assert_eq!(parsed.parts.len(), 1);
+        assert_eq!(parsed.parts[0].fourcc, FourCC::DXIL);
+        assert_eq!(parsed.parts[0].data, b"test");
+    }
+
+    #[test]
+    fn rejects_parts_inside_the_header_or_offset_table() {
+        let mut data = fixture();
+        for offset in [0, HEADER_SIZE as u32, (PART_OFFSET - 1) as u32] {
+            data[HEADER_SIZE..PART_OFFSET].copy_from_slice(&offset.to_le_bytes());
+            assert!(matches!(
+                Container::parse(&data),
+                Err(ShaderError::Malformed("part overlaps container header"))
+            ));
+        }
+    }
+
+    #[test]
+    fn checks_part_ranges_against_the_declared_container_size() {
+        let mut data = fixture();
+        for (size, error) in [
+            (PART_OFFSET - 1, "part table out of bounds"),
+            (PART_OFFSET + 7, "part header out of bounds"),
+            (PART_OFFSET + 11, "part data out of bounds"),
+        ] {
+            data[0x18..0x1c].copy_from_slice(&(size as u32).to_le_bytes());
+            assert!(matches!(
+                Container::parse(&data),
+                Err(ShaderError::Malformed(reason)) if reason == error
+            ));
+        }
+    }
 }
