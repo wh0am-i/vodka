@@ -336,8 +336,8 @@ fn log_small(word: usize, value: u64, context: &CONTEXT) {
 }
 
 /// For a crash report at the title's assertion, on the asserting thread:
-/// what the watch saw of this thread's words in `block`.
-pub(crate) fn at_assertion(block: usize) -> String {
+/// what the watch saw of this thread's words in its TLS block.
+pub(crate) fn at_assertion(read_word: impl Fn(usize) -> Option<u64>) -> String {
     let Some(&slot) = SLOT.get() else {
         return "  TLS write watch: not installed".into();
     };
@@ -360,11 +360,7 @@ pub(crate) fn at_assertion(block: usize) -> String {
         hits.join(", "),
         if seen { "yes" } else { "no" }
     );
-    let small_now = WORDS.iter().any(|word| {
-        // SAFETY: the words are in `block`, this thread's live block.
-        let value = unsafe { ((block + word) as *const u64).read_volatile() };
-        value != 0 && value < SMALL
-    });
+    let small_now = WORDS.iter().copied().filter_map(read_word).any(|value| value != 0 && value < SMALL);
     if small_now && !seen {
         line.push_str(
             "; a word holds a small value no watched write on this thread left: it was written \
