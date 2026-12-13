@@ -363,7 +363,34 @@ fn append_keys(path: &Path, keys: &[String]) -> io::Result<()> {
 
 fn read_keys(path: &Path) -> HashSet<String> {
     let Ok(file) = std::fs::File::open(path) else { return HashSet::new() };
-    BufReader::new(file).lines().map_while(Result::ok).filter(|line| !line.is_empty()).collect()
+    // Read at most a 32-digit key, a CRLF terminator and one extra byte.
+    // Skip the remainder of longer lines without allocating for them.
+    const KEY_LEN: usize = 32;
+    const READ_LIMIT: usize = KEY_LEN + 3;
+    let mut reader = BufReader::new(file);
+    let mut keys = HashSet::new();
+    let mut buf = Vec::with_capacity(READ_LIMIT);
+    loop {
+        buf.clear();
+        match (&mut reader).take(READ_LIMIT as u64).read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(READ_LIMIT) => {
+                if !buf.ends_with(b"\n") && reader.skip_until(b'\n').is_err() {
+                    break;
+                }
+                continue;
+            }
+            Ok(_) => {}
+        }
+        let line = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(&buf);
+        if line.len() == KEY_LEN && line.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            let key = std::str::from_utf8(line).expect("ASCII hex");
+            if !keys.contains(key) {
+                keys.insert(key.to_owned());
+            }
+        }
+    }
+    keys
 }
 
 /// Appends what was put aside and the files lack: the containers first,
@@ -1055,13 +1082,37 @@ mod tests {
     }
 
     #[test]
+    fn malformed_pipeline_hints_cannot_hide_later_drawn_or_quad_keys() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("larp-hints-{}-{nonce}", std::process::id()));
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "fedcba9876543210fedcba9876543210";
+        let mut bytes = format!("{a}\r\n{a}\nshort\n{}\n", a.to_uppercase()).into_bytes();
+        bytes.extend([0xff, b'\n']);
+        // A key-shaped suffix belongs to the same malformed line.
+        let suffix = "cccccccccccccccccccccccccccccccc";
+        bytes.extend_from_slice(format!("{}{suffix}\n", "x".repeat(35)).as_bytes());
+        bytes.extend(std::iter::repeat_n(b'1', 64 * 1024));
+        bytes.extend_from_slice(format!("{a}\n{a}{b}\n{b}").as_bytes());
+        std::fs::write(&path, &bytes)?;
+        let keys = read_keys(&path);
+        let saved = std::fs::read(&path)?;
+        std::fs::remove_file(path)?;
+        assert_eq!(saved, bytes);
+        assert_eq!(keys, HashSet::from([a.to_owned(), b.to_owned()]));
+        Ok(())
+    }
+
+    #[test]
     fn text_keys_append_once_per_line_and_read_as_a_set() -> io::Result<()> {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("larp-keys-{}-{nonce}", std::process::id()));
-        append_keys(&path, &["one".to_owned(), "two".to_owned()])?;
-        append_keys(&path, &["one".to_owned()])?;
-        assert_eq!(std::fs::read(&path)?, b"one\ntwo\none\n");
-        assert_eq!(read_keys(&path), HashSet::from(["one".to_owned(), "two".to_owned()]));
+        let one = format!("{:032x}", 1);
+        let two = format!("{:032x}", 2);
+        append_keys(&path, &[one.clone(), two.clone()])?;
+        append_keys(&path, std::slice::from_ref(&one))?;
+        assert_eq!(std::fs::read_to_string(&path)?, format!("{one}\n{two}\n{one}\n"));
+        assert_eq!(read_keys(&path), HashSet::from([one, two]));
         std::fs::remove_file(path)
     }
 
