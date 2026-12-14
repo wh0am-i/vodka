@@ -517,11 +517,20 @@ fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
 pub(crate) fn on_disk(name: &str) -> bool {
+    let key = parse_hex(name);
+    // A manifest refresh hits persisted blobs using newly computed names.
+    // Those hits do not need the shared writer queue lock.
+    if let (Some(index), Some(key)) = (DISK_INDEX.get(), key.as_ref())
+        && index.contains(key)
+    {
+        return true;
+    }
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
     let Some(dir) = entries() else { return false };
-    if let Some(key) = parse_hex(name) {
+    if let Some(key) = key {
+        // Publication can move a blob from the queue into the index.
         return disk_index(dir).contains(&key);
     }
     std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
