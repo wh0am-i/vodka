@@ -228,7 +228,16 @@ fn replacement_inputs() {
 // checksum tool, with file names passed as data, never as shell code.
 fn sha256(dir: &Path, names: &[String]) -> Vec<String> {
     #[cfg(windows)]
-    let output = Command::new("powershell.exe")
+    let powershell = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .expect("Windows SystemRoot must be an absolute path")
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    #[cfg(windows)]
+    let output = Command::new(&powershell)
         .current_dir(dir)
         .args([
             "-NoProfile",
@@ -249,7 +258,7 @@ fn sha256(dir: &Path, names: &[String]) -> Vec<String> {
         ])
         .env("VODKA_HASH_FILES", names.join("|"))
         .output()
-        .unwrap();
+        .unwrap_or_else(|error| panic!("cannot run {}: {error}", powershell.display()));
     #[cfg(not(windows))]
     let output = Command::new("sha256sum")
         .current_dir(dir)
