@@ -30,6 +30,23 @@ fn read_requires_the_size_seen_during_discovery() {
     assert_eq!(read_payload(&path, 1 << 32), Err(NO_ACCESS));
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "requires permission to create a Windows symbolic link in the fixture directory"]
+fn substituted_blob_leaf_does_not_follow_a_link() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("payload");
+    let target = fixture.0.join("target");
+    std::fs::write(&path, b"abc").unwrap();
+    std::fs::write(&target, b"xyz").unwrap();
+    let expected = path.metadata().unwrap().len();
+    std::fs::remove_file(&path).unwrap();
+    std::os::windows::fs::symlink_file(&target, &path).unwrap();
+
+    assert!(read_payload(&path, expected).is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"xyz");
+}
+
 extern "system" fn record(info: *const BlobInfo, context: *mut c_void) -> bool {
     // SAFETY: report_blobs passes a live record and our exclusive output vector.
     unsafe { (*context.cast::<Vec<u32>>()).push((*info).size) };
