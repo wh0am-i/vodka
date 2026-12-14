@@ -2,6 +2,14 @@
 
 The owner performs game launches. Begin after the baseline and candidate pass their non-game checks and after the save backup and deployment checks in the [security review](security-review.md). Keep a rollback copy of the selected runtime. Use the regular CoopSplitscreenVodka launcher in a separate test environment with a new disposable profile and synthetic or newly generated data. Keep the active launcher's data root, profile and bindings intact. Never use or alter production saves, even for a baseline launch.
 
+## Native checks before deployment
+
+Use a Windows runner on the runtime host with read-only source and dependency inputs, a dedicated output directory, a disposable profile, and no access to credentials, production data or the network. Verify the boundary before compiling. Record the pinned source commit, MSVC Rust and SDK versions, feature flags and built binaries. Run the normal workspace regression suite and release CPU build for the selected configuration after auditing the build-time inputs.
+
+- Exercise `larp-hle` async cancellation, completion and termination alongside synthetic save reads and forced mapping failures. Verify that a previously mapped neighboring page still contains its fixture data after a failed join. Exercise leaf reparse handling in the synthetic save root.
+- Exercise `larp-loader` exception diagnostics against reserved pages and unaligned stack reads, and verify TLS diagnostics in the diagnostics build. Exercise the DXIL validator's actual DLL selection and exit paths in a separate process.
+- Use disposable D3D12 fixtures and the debug layer to check compute layouts, sampler copies and descriptor lifetimes, cached PSO fallback, and streaming release and trim. Include device-loss and resource-pressure cases where the fixture supports them.
+
 ## Startup and cache reuse
 
 1. Record the build commit, GPU and driver version, title build, mods configuration and effective values of `LARP_CACHE_DIR`, `LARP_PIPELINE_CACHE_DIR`, `LARP_MODS_DIR`, `LARP_WARM_MANIFEST`, and `LARP_LAZY_PIPELINES` in a private note. This branch derives PSO storage from the cache root. It does not read `LARP_PIPELINE_CACHE_DIR`.
@@ -9,6 +17,8 @@ The owner performs game launches. Begin after the baseline and candidate pass th
 3. For each build, record a cold launch, exit normally to allow writes to finish, and record three warm launches. Use the same route to the first interactable frame and save the logs privately. Record render-phase wait, shader hits and translations, manifest skips, PSO blob hits, driver-rejected blobs, fresh PSO compilations, peak RAM and VRAM, and worker/queue counters. If a metric is unavailable, mark it unavailable. Driver-private caches can stay warm even when VODKA's fixtures are cold.
 4. In the candidate cache alone, use configuration **A**, then **B** with a different `LARP_MODS_DIR`, then **A** again. Verify each context gets its own manifest file and returning to A can skip compatible work. Verify each configuration supplies the intended mods and uses the same title build, GPU and driver. In a separate isolated run, `LARP_WARM_MANIFEST=verify` can rebuild descriptions to compare manifest names with computed blob keys.
 5. Repeat A/B with overlapping launches only in a dedicated test environment with separate save and mods state and a deliberately shared disposable cache. Verify complete manifests and reusable blobs after both writers finish. Run missing, truncated, or driver-rejected cache cases against copies of the disposable fixture. Record whether each request recompiles safely and whether valid neighbor entries remain usable.
+
+Use stock v0.7.1 as a separate reference with its own disposable cache. Record an initial run and subsequent warm runs for each build. Cache identities and pipeline preparation behavior can change across releases, so label the version and cache history in each capture.
 
 ## Rendering, frame pacing, and input
 

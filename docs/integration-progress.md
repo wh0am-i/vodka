@@ -10,6 +10,14 @@ The integration branch is `dev/upstream-integration`, based on v0.7.0 plus the p
 - The shader and PSO directories, an older shared manifest, a scoped manifest and recent launch logs exist. The configured title save root exists and its directory entry was not marked as a reparse point. The actual paths and launcher configuration are private and excluded from this repository. No save contents were read, and no deployment, backup or game launch was performed.
 - The runtime host has a Rust `1.98.1` MSVC toolchain directory, Visual Studio tooling and Windows SDK `10.0.26100.0`. An isolated Windows build runner was not demonstrated. The owner's execution boundary places compilation and regression execution on the runtime host, with the development machine reserved for source review and Git.
 
+## Validation checkpoint, 2026-12-14
+
+- Verified the 22 published commits at `41bdeb14f59a9c230ef26f7d8f4c1b15b377f7e1`. Upstream `main` and the peeled `v0.7.1` tag both pointed to `0585b4086b34ce767e0e2e16274ddab240ceba9a`. The integration branch still uses the v0.7.0 cache-fix base. The installed stock v0.7.1 is a separate comparison build.
+- A source fixture compiled with Rust 1.98.1 in offline, isolated WSL on the runtime host passed 79 tests at the published head. The extracted modules and helpers covered DXBC, DXIL, GFX ranges, warm manifests, history, blob validation, shader cache write failure, callback lifetime, synthetic save reads and ABI layout, translation setting restoration, mock COM output ownership, queue wait accounting, pager accounting, sampler bounds and projection checks. The compute-barrier test used enum values independently confirmed in the Windows SDK 10.0.26100.0 header.
+- Follow-up `ce6983cd71a603a49aae1f0bab56a73142cd7df2` checks arena page indices before narrowing. The expanded fixture passed 82 tests, including the new range checks, a simulated pager block release, and placeholder bookkeeping. All 17 async cases passed in 20 repeated runs with four test threads. The fixture used mock interfaces for platform operations. The full Windows build and native regression suite are pending.
+- Source review continued on deferred PRs and checked the v0.7.1 overlap for shader publication fallback and worker recovery. No additional PR implementations entered this branch during validation. The audit records current heads and follow-ups.
+- No deployment, save backup or gameplay measurement was performed. The native build and test suite require a Windows runner whose access to live profiles, caches, installations and credentials is demonstrably isolated. WSL covers the portable fixtures.
+
 ## Existing-build log baseline
 
 | Observation | Latest recorded launch | Another recorded launch |
