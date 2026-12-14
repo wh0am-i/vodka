@@ -1333,6 +1333,12 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
 }
 
+/// Records that native mod discovery found no modules to load in the
+/// requested Play configuration. Call before using the warm manifest.
+pub fn confirm_no_native_mods() {
+    manifest::confirm_no_native_mods();
+}
+
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):
 /// while the title's threads wait for pipelines it is fed ([`make`]).
 pub fn feed_watchdog_at(at: usize) {
