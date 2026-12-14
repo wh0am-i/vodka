@@ -145,25 +145,22 @@ const FATAL: [i32; 6] = [
 /// to that handler alone: it may have refused an unwritable cache line.
 /// `monitorx`/`mwaitx` are wait hints, so a spin loop works with mwaitx as a yield.
 unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
-    // SAFETY: the system passes valid exception pointers. The faulting
-    // instruction's first byte was readable when the CPU fetched it, and
-    // with it the rest of its page; that it still is rests on the title
-    // not unmapping or protecting code another of its threads is running
-    // (as `console_insn::emulate`, which reads it first, rests on it).
+    // SAFETY: the system passes valid exception pointers.
     unsafe {
         let record = &*(*info).ExceptionRecord;
         let context = &mut *(*info).ContextRecord;
         if record.ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION {
             return false;
         }
-        let code = context.Rip as *const u8;
         // Only bytes inside the faulting instruction's page are read, by
         // every form below: the next page may not be mapped, and an
         // instruction the CPU refused may be one byte long.
         let room = 0x1000 - (context.Rip as usize & 0xfff);
         let mut bytes = [0u8; 32];
         let n = room.min(bytes.len());
-        std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
+        if !diagnostic_read(context.Rip as usize, &mut bytes[..n]) {
+            return false;
+        }
         match bytes[..n] {
             [0x0f, 0x01, 0xfa, ..] => {}
             [0x0f, 0x01, 0xfb, ..] => std::thread::yield_now(),
@@ -896,9 +893,8 @@ mod clwb_loop_tests {
         assert_eq!(run_loop(u64::MAX - 16, 0x100), (4, u64::MAX - 16));
     }
 
-    /// One exception at the last `code.len()` bytes of a page whose next
-    /// page is reserved and not committed: whether it was emulated, and the
-    /// bytes stepped over. A read past the page would fault here.
+    /// One exception at the last `code.len()` bytes of a readable page, or
+    /// at the start of the inaccessible page when the slice is empty.
     fn at_page_end(code: &[u8]) -> (bool, u64) {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
@@ -910,8 +906,10 @@ mod clwb_loop_tests {
         assert!(!unsafe { VirtualAlloc(pages.cast(), 0x1000, MEM_COMMIT, PAGE_READWRITE) }.is_null());
         // SAFETY: inside the committed page.
         let start = unsafe { pages.add(0x1000 - code.len()) };
-        // SAFETY: as above, `code.len()` bytes to the page's end.
-        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), start, code.len()) };
+        if !code.is_empty() {
+            // SAFETY: `code.len()` writable bytes up to the page's end.
+            unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), start, code.len()) };
+        }
 
         // SAFETY: plain data, for which all zeros is a value.
         let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
@@ -924,14 +922,18 @@ mod clwb_loop_tests {
             ExceptionRecord: &mut record,
             ContextRecord: &mut ctx.0,
         };
-        // SAFETY: valid exception pointers, and `Rip` at readable bytes
-        // that run to the end of their page, which is what the handler is
-        // given by the system.
+        // SAFETY: the exception pointers are valid. The fallback checks
+        // whether its instruction window is still readable.
         let done = unsafe { emulate_amd_only(&mut ptrs) };
         let stepped = ctx.0.Rip - start as u64;
         // SAFETY: the reservation made above.
         unsafe { VirtualFree(pages.cast(), 0, MEM_RELEASE) };
         (done, stepped)
+    }
+
+    #[test]
+    fn amd_fallback_refuses_an_inaccessible_instruction_page() {
+        assert_eq!(at_page_end(&[]), (false, 0));
     }
 
     /// A whole `clwb` in the last four bytes of a page is emulated: the
