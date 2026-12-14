@@ -1212,6 +1212,8 @@ struct CacheSummary {
 /// Report cumulative totals at both, without draining counters or flushing the writer.
 pub(super) fn report_cache_reuse(checkpoint: &'static str) {
     let (shader_hits, shader_misses) = crate::shader_cache::counts();
+    let manifest_skipped = super::manifest::SKIPPED.load(Relaxed);
+    let skipped_with_blob = PASSED_OVER.load(Relaxed);
     let summary = COUNTS.cache_summary(
         (shader_hits, shader_misses, crate::shader_cache::store_failures()),
         LOADED.load(Relaxed),
@@ -1225,6 +1227,9 @@ pub(super) fn report_cache_reuse(checkpoint: &'static str) {
         shader_hits = summary.shader_hits,
         shader_misses = summary.shader_misses,
         shader_store_failures = summary.shader_store_failures,
+        manifest_skipped,
+        skipped_after_description = skipped_with_blob.saturating_sub(manifest_skipped),
+        manifest_mismatches = super::manifest::MISMATCHED.load(Relaxed),
         loaded_with_blob = summary.loaded_with_blob,
         made_without = summary.made_without,
         no_entry = summary.no_entry,

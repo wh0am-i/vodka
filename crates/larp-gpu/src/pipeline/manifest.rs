@@ -322,16 +322,18 @@ pub(crate) fn load() {
         return;
     }
     let ms = began.elapsed().as_millis() as u64;
+    let identity = blake3::Hash::from_bytes(identity);
     if count > 0 {
         tracing::info!(
             entries = count,
+            %identity,
             file = found,
             ?mode,
             ms,
             "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
         );
     } else {
-        tracing::info!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
+        tracing::info!(%identity, file = found, ?mode, ms, "pipeline warm manifest: no entries");
     }
 }
 
@@ -345,7 +347,7 @@ fn manifest_path(dir: &Path, identity: &[u8; IDENTITY]) -> PathBuf {
 fn load_from(dir: &Path, identity: [u8; IDENTITY], mode: Mode) -> (Loaded, &'static str) {
     let path = manifest_path(dir, &identity);
     let read = match std::fs::read(&path) {
-        Ok(bytes) => decode(&bytes, &identity).ok_or("invalid manifest"),
+        Ok(bytes) => decode(&bytes, &identity),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Err("none"),
         Err(e) => {
             tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
@@ -487,24 +489,33 @@ fn matches_header(header: &[u8; HEADER], identity: &[u8; IDENTITY]) -> bool {
 }
 
 /// Verify the entire snapshot before trusting any mapping.
-fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
-    let (body, digest) = bytes.split_last_chunk::<{ blake3::OUT_LEN }>()?;
-    let (header, payload) = body.split_first_chunk::<HEADER>()?;
+fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Result<Entries, &'static str> {
+    let (body, digest) = bytes.split_last_chunk::<{ blake3::OUT_LEN }>().ok_or("truncated digest")?;
+    let (header, payload) = body.split_first_chunk::<HEADER>().ok_or("truncated header")?;
+    if !header.starts_with(MAGIC) {
+        return Err("wrong format");
+    }
+    if !matches_header(header, identity) {
+        return Err("wrong identity");
+    }
     let (records, tail) = payload.as_chunks::<RECORD>();
-    if !matches_header(header, identity) || !tail.is_empty() || blake3::hash(body).as_bytes() != digest {
-        return None;
+    if !tail.is_empty() {
+        return Err("partial record");
+    }
+    if blake3::hash(body).as_bytes() != digest {
+        return Err("digest mismatch");
     }
     let mut entries = Entries::with_capacity(records.len());
     let mut previous = None;
     for record in records {
-        let (key, name) = record.split_first_chunk::<16>()?;
+        let (key, name) = record.split_first_chunk::<16>().ok_or("partial key")?;
         if previous.is_some_and(|last| last >= key) {
-            return None;
+            return Err("unordered or duplicate key");
         }
         previous = Some(key);
-        entries.insert(*key, name.try_into().ok()?);
+        entries.insert(*key, name.try_into().map_err(|_| "partial blob name")?);
     }
-    Some(entries)
+    Ok(entries)
 }
 
 /// The file of `entries` (in sorted order, so that one content is one file).
@@ -931,7 +942,7 @@ mod tests {
             "LARP_TRANSITION_RUNS", "LARP_COALESCE_LIST_BARRIERS",
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",
         ] {
-            let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
+            let entries = with(key).unwrap_or_else(|error| panic!("{key} invalidated the manifest: {error}"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
         for key in [
@@ -943,7 +954,7 @@ mod tests {
             "LARP_FRAME_RATE_UNKNOWN", "LARP_MEM_LOG_UNKNOWN",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
-            assert!(with(key).is_none(), "{key} must stay in the identity");
+            assert_eq!(with(key), Err("wrong identity"), "{key} must stay in the identity");
         }
     }
 
@@ -1109,10 +1120,15 @@ mod tests {
         let mut truncated = damaged.clone();
         truncated.drain(HEADER + RECORD..HEADER + 2 * RECORD);
         damaged[HEADER + RECORD + 16] ^= 1;
-        for bytes in [damaged, truncated, vec![0; HEADER - 1], encode(&[8; IDENTITY], vec![(name(1), name(3))])] {
+        for (bytes, reason) in [
+            (damaged, "digest mismatch"),
+            (truncated, "digest mismatch"),
+            (vec![0; HEADER - 1], "truncated header"),
+            (encode(&[8; IDENTITY], vec![(name(1), name(3))]), "wrong identity"),
+        ] {
             std::fs::write(&path, bytes)?;
             let (loaded, found) = load_from(&dir, id, Mode::On);
-            assert_eq!(found, "invalid manifest");
+            assert_eq!(found, reason);
             assert!(state(&loaded).entries.is_empty());
             let listed = state(&loaded).entries.contains_key(&name(1));
             assert_eq!(warm_decision(loaded.mode, true, listed, true), Warm::Normal);
@@ -1177,7 +1193,7 @@ mod tests {
         assert!(state(&loaded).dirty);
         std::fs::remove_file(&dir)?;
         assert_eq!(flush_loaded(&loaded).unwrap()?, 1);
-        assert_eq!(decode(&std::fs::read(&loaded.path)?, &loaded.identity), Some(entries));
+        assert_eq!(decode(&std::fs::read(&loaded.path)?, &loaded.identity), Ok(entries));
         assert!(flush_loaded(&loaded).is_none());
         std::fs::remove_file(&loaded.path)?;
         std::fs::remove_dir(dir)
@@ -1193,11 +1209,11 @@ mod tests {
         assert_eq!(&body[..MAGIC.len()], b"VICMAN02");
         assert_eq!(digest, blake3::hash(body).as_bytes());
         let expected: Entries = entries.iter().copied().collect();
-        assert_eq!(decode(&bytes, &identity), Some(expected));
+        assert_eq!(decode(&bytes, &identity), Ok(expected));
         assert_eq!(bytes, encode(&identity, entries.iter().rev().copied().collect()));
-        assert_eq!(decode(&bytes, &[8u8; IDENTITY]), None);
+        assert_eq!(decode(&bytes, &[8u8; IDENTITY]), Err("wrong identity"));
         let empty = encode(&identity, vec![]);
-        assert_eq!(decode(&empty, &identity), Some(Entries::new()));
+        assert_eq!(decode(&empty, &identity), Ok(Entries::new()));
 
         let dir = fixture("replace")?;
         let path = manifest_path(&dir, &identity);
@@ -1213,14 +1229,14 @@ mod tests {
         let id = parts().identity();
         let mut bytes = encode(&id, vec![(name(1), name(2)), (name(3), name(4))]);
         for i in 0..bytes.len() {
-            assert!(decode(&bytes[..i], &id).is_none(), "truncated to {i} bytes");
+            assert!(decode(&bytes[..i], &id).is_err(), "truncated to {i} bytes");
             bytes[i] ^= 1;
-            assert!(decode(&bytes, &id).is_none(), "flipped byte {i}");
+            assert!(decode(&bytes, &id).is_err(), "flipped byte {i}");
             bytes[i] ^= 1;
         }
         for n in 1..=RECORD {
             bytes.push(9);
-            assert!(decode(&bytes, &id).is_none(), "{n} extra bytes");
+            assert!(decode(&bytes, &id).is_err(), "{n} extra bytes");
         }
     }
 
@@ -1230,7 +1246,7 @@ mod tests {
         let check_invalid = |mut body: Vec<u8>| {
             let digest = blake3::hash(&body);
             body.extend_from_slice(digest.as_bytes());
-            assert!(decode(&body, &id).is_none());
+            assert!(decode(&body, &id).is_err());
         };
         let mut body = encode(&id, vec![(name(1), name(2)), (name(3), name(4))]);
         body.truncate(HEADER + 2 * RECORD);
