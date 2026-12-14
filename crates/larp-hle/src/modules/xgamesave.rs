@@ -1082,21 +1082,35 @@ fn blob_size(bytes: u64) -> Result<u32, HRESULT> {
 fn read_payload(path: &Path, expected: u64) -> Result<Vec<u8>, HRESULT> {
     use std::io::Read;
 
-    let size = blob_size(expected)?;
-    let file = std::fs::File::open(path).map_err(|e| io_error!("read_blob", e))?;
+    let size = usize::try_from(blob_size(expected)?).map_err(|_| NO_ACCESS)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(path).map_err(|e| io_error!("read_blob", e))?;
+    let meta = file.metadata().map_err(|e| io_error!("read_blob", e))?;
+    if !meta.is_file() || layout::linked(&meta) || meta.len() != expected {
+        save_warning!("read_blob", "invalid_or_changed_file", NO_ACCESS);
+        return Err(NO_ACCESS);
+    }
     // Discovery and the read share the save lock, but an external writer
     // can still change the file. Probe one extra byte to catch growth.
     let mut data = Vec::new();
-    data.try_reserve_exact(size as usize + 1)
-        .map_err(|_| NO_ACCESS)?;
-    file.take(expected + 1)
-        .read_to_end(&mut data)
-        .map_err(|e| io_error!("read_blob", e))?;
-    if data.len() != size as usize {
-        save_warning!("read_blob", "size_changed", NO_ACCESS);
-        return Err(NO_ACCESS);
+    data.try_reserve_exact(size).map_err(|_| NO_ACCESS)?;
+    data.resize(size, 0);
+    file.read_exact(&mut data).map_err(|e| io_error!("read_blob", e))?;
+    match file.read_exact(&mut [0]) {
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(data),
+        Err(error) => Err(io_error!("read_blob", error)),
+        Ok(()) => {
+            save_warning!("read_blob", "size_changed", NO_ACCESS);
+            Err(NO_ACCESS)
+        }
     }
-    Ok(data)
 }
 
 /// Reads the named blobs (all of them for `None`) of a container.
