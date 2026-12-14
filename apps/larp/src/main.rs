@@ -325,6 +325,9 @@ fn main() -> Result<()> {
             // Include the faulting module in the launcher's current-run diagnostics.
             larp_loader::report_unhandled_crashes();
             let mode = prepare_mode.unwrap_or(if pipelines { PrepareMode::Full } else { PrepareMode::Fast });
+            if mode == PrepareMode::Balanced && mods::no_native_mod_candidates() {
+                larp_gpu::pipeline::confirm_no_native_mods();
+            }
             translate::prepare_shaders(paths, mode, jobs)
         }
         Command::Run {
@@ -340,7 +343,9 @@ fn main() -> Result<()> {
             // Mods load before the title is mapped and started, as LarpCity's do.
             if execute {
                 mods::start_ultrawide(exe.parent());
-                mods::load_mods();
+                if mods::load_mods_and_check_absence() {
+                    larp_gpu::pipeline::confirm_no_native_mods();
+                }
             }
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
         }

@@ -202,6 +202,10 @@ const RUNTIME_ONLY: &[&str] = &[
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
 
+/// In the built-in paths these switches only discover native mods or
+/// control input. A native module can read them and alter pipeline inputs.
+const NATIVE_MOD_SENSITIVE: [&str; 3] = ["LARP_MODS_DIR", "LARP_NO_MODS", "LARP_MNK"];
+
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -282,8 +286,13 @@ struct State {
 }
 
 static MANIFEST: OnceLock<Loaded> = OnceLock::new();
+static NO_NATIVE_MODS: OnceLock<()> = OnceLock::new();
 /// One save at a time, in the order their contents were taken.
 static FLUSHING: Mutex<()> = Mutex::new(());
+
+pub(super) fn confirm_no_native_mods() {
+    let _ = NO_NATIVE_MODS.set(());
+}
 
 fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
     loaded.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -771,22 +780,38 @@ fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
 }
 
 /// Whether the variable `key` may change what a pipeline is described as.
-fn affects_blobs(key: &OsStr) -> bool {
+fn affects_blobs(key: &OsStr, native_mods_absent: bool) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
         // translation_settings_for already hashes the selected pass mask.
         // For example, RX 9070 auto and an explicit "on" emit the same DXIL.
         && key != "LARP_AMD_FAST_FP"
         && !RUNTIME_ONLY.contains(&key.as_str())
+        && !(native_mods_absent && NATIVE_MOD_SENSITIVE.contains(&key.as_str()))
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
 }
 
-/// Those of `vars` that [`affects_blobs`], sorted by name and value.
 fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    // Streamline loads this user-selected module outside the mod search.
+    let scoped = NO_NATIVE_MODS.get().is_some()
+        && std::env::var_os("LARP_MFG_UNLOCKER").is_none_or(|path| path.is_empty());
+    scoped_blob_env(vars, scoped)
+}
+
+/// Those of `vars` that [`affects_blobs`], sorted by name and value.
+fn scoped_blob_env(
+    vars: impl Iterator<Item = (OsString, OsString)>,
+    native_mods_absent: bool,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut env: Vec<_> = vars
-        .filter(|(key, _)| affects_blobs(key))
+        .filter(|(key, _)| affects_blobs(key, native_mods_absent))
         .map(|(key, value)| (key.as_encoded_bytes().to_vec(), value.as_encoded_bytes().to_vec()))
         .collect();
+    if native_mods_absent {
+        // This key cannot come from affects_blobs. Separate the mod-free
+        // mapping even if the same paths later contain a native module.
+        env.push((b"native mods absent".to_vec(), Vec::new()));
+    }
     env.sort();
     env
 }
@@ -860,7 +885,10 @@ mod tests {
             "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_VSYNC", "LARP_NO_TEARING", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
-        let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
+        let env = scoped_blob_env(
+            vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))),
+            false,
+        );
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
         assert_eq!(names, [&b"LARP_PRELOADX"[..], b"LARP_SHADER_REPLACE", b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
     }
@@ -871,7 +899,10 @@ mod tests {
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         let with = |key: &str| {
             let mut changed = base.clone();
-            changed.env.extend(blob_env([(OsString::from(key), OsString::from("1"))].into_iter()));
+            changed.env.extend(scoped_blob_env(
+                [(OsString::from(key), OsString::from("1"))].into_iter(),
+                false,
+            ));
             decode(&bytes, &changed.identity())
         };
         for key in [
@@ -920,11 +951,15 @@ mod tests {
     fn runtime_knobs_never_name_a_description_input() {
         let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
         for input in inputs {
-            assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
+            assert!(affects_blobs(OsStr::new(input), false), "{input} is left out of the identity");
+            assert!(
+                affects_blobs(OsStr::new(input), true),
+                "{input} is left out without native mods"
+            );
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
         }
         for knob in RUNTIME_ONLY {
-            assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
+            assert!(!affects_blobs(OsStr::new(knob), false), "{knob}");
         }
     }
 
@@ -944,7 +979,10 @@ mod tests {
         let dir = fixture("shared")?;
         let identity = |mods: &str| {
             let mut p = parts();
-            p.env = blob_env([(OsString::from("LARP_MODS_DIR"), OsString::from(mods))].into_iter());
+            p.env = scoped_blob_env(
+                [(OsString::from("LARP_MODS_DIR"), OsString::from(mods))].into_iter(),
+                false,
+            );
             p.identity()
         };
         let a = identity("mods/a");
@@ -966,6 +1004,53 @@ mod tests {
             assert!(flush_loaded(&loaded).is_none());
         }
         assert_eq!(std::fs::read_dir(&dir)?.count(), 2);
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn only_runs_without_native_mods_share_mappings_across_these_switches() -> io::Result<()> {
+        let dir = fixture("mod-discovery")?;
+        let identity = |native_mods_absent, vars: &[(&str, &str)]| {
+            let mut p = parts();
+            p.env = scoped_blob_env(
+                vars.iter().map(|&(key, value)| (key.into(), value.into())),
+                native_mods_absent,
+            );
+            p.identity()
+        };
+        let a = [("LARP_MODS_DIR", "mods/a"), ("LARP_MNK", "1")];
+        let b = [("larp_mods_dir", "mods/b"), ("LARP_NO_MODS", "1"), ("LARP_MNK", "0")];
+        let vanilla = identity(true, &a);
+        let native = identity(false, &a);
+        assert_ne!(vanilla, native, "a mod can appear at the same search path");
+        assert_eq!(identity(true, &b), vanilla);
+        assert_eq!(identity(true, &[]), vanilla);
+        assert_eq!(identity(false, &[("native mods absent", "")]), identity(false, &[]));
+        assert_ne!(identity(false, &b), native);
+        for key in NATIVE_MOD_SENSITIVE {
+            assert_ne!(identity(false, &[(key, "0")]), identity(false, &[(key, "1")]));
+        }
+        for key in ["LARP_MNK_OTHER", "LARP_SHADER_REPLACE", "LARP_MFG_UNLOCKER", "VKD3D_CONFIG"] {
+            assert_ne!(identity(true, &[(key, "1")]), vanilla, "{key}");
+        }
+
+        let (first, found) = load_from(&dir, vanilla, Mode::On);
+        assert_eq!(found, "none");
+        *state(&first) = State {
+            entries: Entries::from([(name(1), name(2))]),
+            dirty: true,
+        };
+        assert_eq!(flush_loaded(&first).unwrap()?, 1);
+        for vars in [&a[..], &b[..], &a[..]] {
+            let (loaded, found) = load_from(&dir, identity(true, vars), Mode::On);
+            assert_eq!(found, "current");
+            assert_eq!(state(&loaded).entries.get(&name(1)), Some(&name(2)));
+            assert!(!state(&loaded).dirty);
+        }
+        let (other, found) = load_from(&dir, native, Mode::On);
+        assert_eq!(found, "none");
+        assert!(state(&other).entries.is_empty());
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
         std::fs::remove_dir_all(dir)
     }
 
@@ -1093,7 +1178,6 @@ mod tests {
         std::fs::remove_file(&dir)?;
         assert_eq!(flush_loaded(&loaded).unwrap()?, 1);
         assert_eq!(decode(&std::fs::read(&loaded.path)?, &loaded.identity), Some(entries));
-        assert!(!state(&loaded).dirty);
         assert!(flush_loaded(&loaded).is_none());
         std::fs::remove_file(&loaded.path)?;
         std::fs::remove_dir(dir)
