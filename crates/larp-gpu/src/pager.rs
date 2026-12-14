@@ -682,7 +682,7 @@ impl State {
     /// The arena page of `address`, if it lies in the arena.
     fn page_of(&self, address: usize) -> Option<u32> {
         let off = address.checked_sub(self.base)?;
-        let page = (off / PAGE) as u32;
+        let page = u32::try_from(off / PAGE).ok()?;
         (page < self.pages).then_some(page)
     }
 
@@ -893,41 +893,29 @@ impl State {
         Some(self.address(page))
     }
 
-    /// Gives back `n` slots from `address` (the title's
-    /// `xmem_pager_free_small`): a page handed out as a one-page block
-    /// becomes a small page first, all of its slots handed out; a small page
-    /// emptied goes back, and takes 64 KiB from the title's count. Returns the
-    /// resulting contiguous free slot run on the touched small-page class.
-    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str) -> FreedSlots {
-        let Some(page) = self.page_of(address) else {
-            breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
-            return FreedSlots::default();
-        };
+    fn slot_range(&self, address: usize, n: u32) -> Option<(u32, u32)> {
+        let page = self.page_of(address)?;
         let slot = ((address - self.address(page)) / SLOT) as u32;
-        if n == 0 || slot + n > 16 || address % SLOT != 0 {
+        (address % SLOT == 0 && n != 0 && n <= 16 - slot).then_some((page, slot))
+    }
+
+    /// Gives back `n` slots from `address` (the title's
+    /// `xmem_pager_free_small`). Only `trim` can convert a one-page block.
+    /// An emptied small page takes 64 KiB from the title's count. Returns
+    /// the resulting contiguous free slot run for the given class.
+    fn unslot(&mut self, t: &Locked, address: usize, n: u32, gpu: bool, what: &str) -> FreedSlots {
+        let Some((page, slot)) = self.slot_range(address, n) else {
             breach(format_args!(
                 "{what}: {n} slots from {address:#x} do not lie in one small page; nothing is given back"
             ));
             return FreedSlots::default();
-        }
-        if !self.small.contains_key(&page) {
-            match self.blocks.get(&page) {
-                Some(b) if b.order == 0 => {
-                    let gpu = b.kind == Kind::Gpu;
-                    self.blocks.remove(&page);
-                    // Its 64 KiB stay counted, as the small page's.
-                    self.set_small(page, Small { gpu, used: u16::MAX });
-                    add(MADE_SMALL, 1);
-                }
-                _ => {
-                    breach(format_args!(
-                        "{what}: {n} slots from {address:#x}, a page that is no small page; nothing is given back"
-                    ));
-                    return FreedSlots::default();
-                }
-            }
-        }
-        let mut s = self.small[&page];
+        };
+        let Some(mut s) = self.small.get(&page).copied().filter(|s| s.gpu == gpu) else {
+            breach(format_args!(
+                "{what}: {n} slots from {address:#x} are not in a small page of this class; nothing is given back"
+            ));
+            return FreedSlots::default();
+        };
         let mask = (((1u32 << n) - 1) as u16) << slot;
         if s.used & mask != mask {
             breach(format_args!(
@@ -1298,7 +1286,7 @@ unsafe fn alloc_map_locked_inner(t: &Locked, st: &mut State, map: *mut u8) -> Re
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                let _ = st.unslot(t, at, slots_for(s), "a refused map's hand-out back");
+                let _ = st.unslot(t, at, slots_for(s), i >= virtuals, "a refused map's hand-out back");
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
                 let _ = st.unblock(at, s, kind, "a refused map's hand-out back");
@@ -1372,7 +1360,7 @@ pub unsafe fn free_map(map: *mut u8) {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
-            freed_slots.merge(st.unslot(&t, at, slots_for(size), "a map's small chunk"));
+            freed_slots.merge(st.unslot(&t, at, slots_for(size), gpu, "a map's small chunk"));
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
@@ -1416,7 +1404,11 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> FreedSlo
             breach(format_args!("a trim of {at:#x}+{size:#x}, which is no block; nothing is given back"));
             return FreedSlots::default();
         };
-        if b.kind != Kind::Cpu || b.order != 0 || size > PAGE as u64 || kept > 16 {
+        if b.kind != Kind::Cpu
+            || b.order != 0
+            || size.div_ceil(PAGE as u64) != u64::from(b.committed)
+            || kept > 16
+        {
             // The title's trim writer trims chunks of at most 64 KiB, which
             // are one page.
             breach(format_args!(
@@ -1426,8 +1418,12 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> FreedSlo
             ));
             return FreedSlots::default();
         }
-        if kept & 0xF != 0 {
-            return st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim");
+        if (1..16).contains(&kept) {
+            st.blocks.remove(&page);
+            // Its 64 KiB stay counted while the retained slots are live.
+            st.set_small(page, Small { gpu: false, used: u16::MAX });
+            add(MADE_SMALL, 1);
+            return st.unslot(t, at + usize::from(kept) * SLOT, 16 - u32::from(kept), false, "a trim");
         }
         return FreedSlots::default();
     }
@@ -1443,7 +1439,11 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> FreedSlo
     }
     let n = slots_for(size);
     if u32::from(kept) < n {
-        return st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk");
+        if st.slot_range(at, n).is_none() {
+            breach(format_args!("a trim of {at:#x}+{size:#x} crosses a small page; nothing is given back"));
+            return FreedSlots::default();
+        }
+        return st.unslot(t, at + usize::from(kept) * SLOT, n - u32::from(kept), false, "a trim of a small chunk");
     }
     FreedSlots::default()
 }
@@ -2230,6 +2230,19 @@ mod tests {
     }
 
     #[test]
+    fn page_lookup_rejects_addresses_outside_the_arena() {
+        let base = 2 * PAGE;
+        let arena = State::new(base, 2);
+        assert_eq!(arena.page_of(base - 1), None);
+        assert_eq!(arena.page_of(base), Some(0));
+        assert_eq!(arena.page_of(base + 2 * PAGE - 1), Some(1));
+        assert_eq!(arena.page_of(base + 2 * PAGE), None);
+        if let Ok(offset) = usize::try_from((u64::from(u32::MAX) + 1) * PAGE as u64) {
+            assert_eq!(arena.page_of(base + offset), None);
+        }
+    }
+
+    #[test]
     fn three_page_map_rejects_bad_frees_then_returns_its_whole_buddy() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let page = PAGE as u64;
@@ -2319,6 +2332,39 @@ mod tests {
         map[32..].copy_from_slice(&((4 * SLOT) as u64).to_le_bytes());
         unsafe { free_map(map.as_mut_ptr()) };
         assert_eq!(epochs(), [budget + 1, cpu12 + 2, cpu13 + 1, gpu + 1]);
+        assert_eq!(TEST_USED.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn ordinary_small_frees_reject_a_whole_block_and_the_wrong_class() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(2, (2 * PAGE) as u64);
+        let mut whole = single_virtual_map(PAGE as u64);
+        let mut gpu = single_physical_map(SLOT as u64);
+        assert!(unsafe { alloc_map(whole.as_mut_ptr()) });
+        assert!(unsafe { alloc_map(gpu.as_mut_ptr()) });
+
+        let mut whole_as_small = whole;
+        whole_as_small[32..].copy_from_slice(&(SLOT as u64).to_le_bytes());
+        let mut gpu_as_cpu = gpu;
+        gpu_as_cpu[0] = 1;
+        gpu_as_cpu[1] = 0;
+        unsafe {
+            free_map(whole_as_small.as_mut_ptr());
+            free_map(gpu_as_cpu.as_mut_ptr());
+        }
+        {
+            let guard = state();
+            let st = guard.as_ref().unwrap();
+            assert_eq!(st.blocks.len(), 1);
+            assert_eq!(st.small.len(), 1);
+            assert_eq!(st.counted, (2 * PAGE) as u64);
+        }
+
+        unsafe {
+            free_map(whole.as_mut_ptr());
+            free_map(gpu.as_mut_ptr());
+        }
         assert_eq!(TEST_USED.load(Relaxed), 0);
     }
 
