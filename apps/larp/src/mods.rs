@@ -70,11 +70,18 @@ fn file_stem(path: &Path) -> String {
 /// name already seen in an earlier folder skipped, and tells `event` what
 /// happened to each. In a folder with a plugin host, the `.asi` files wait
 /// for the host's result: left to the host once it has loaded, else loaded
-/// after it, as without a host.
-fn load_folders(folders: Vec<Vec<PathBuf>>, mut load: impl FnMut(&Path) -> Result<(), u32>, mut event: impl FnMut(ModEvent)) {
+/// after it, as without a host. Returns whether a native load was attempted.
+fn load_folders(
+    folders: Vec<Vec<PathBuf>>,
+    mut load: impl FnMut(&Path) -> Result<(), u32>,
+    mut event: impl FnMut(ModEvent),
+) -> bool {
     let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
     let mut seen: HashSet<String> = HashSet::new();
+    let mut attempted = false;
     let mut load_one = |path: PathBuf, event: &mut dyn FnMut(ModEvent)| -> bool {
+        // A failed load may still have run module initialization code.
+        attempted = true;
         match load(&path) {
             Ok(()) => {
                 event(ModEvent::Loaded(path));
@@ -116,6 +123,7 @@ fn load_folders(folders: Vec<Vec<PathBuf>>, mut load: impl FnMut(&Path) -> Resul
             }
         }
     }
+    attempted
 }
 
 /// The folders mods are read from, in order: `LARP_MODS_DIR` when set, then
@@ -199,14 +207,12 @@ fn unlisted_resolution() -> Option<(u32, u32)> {
     (!larp_game::settings::title_lists(w, h)).then_some((w, h))
 }
 
-/// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless
-/// `LARP_NO_MODS=1`.
-pub fn load_mods() {
-    if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
-        tracing::info!("mods: off (LARP_NO_MODS=1)");
-        return;
-    }
-    let folders: Vec<Vec<PathBuf>> = mod_dirs()
+fn native_mods_disabled() -> bool {
+    std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1")
+}
+
+fn mod_files() -> Vec<Vec<PathBuf>> {
+    mod_dirs()
         .iter()
         .filter_map(|dir| std::fs::read_dir(dir).ok())
         .map(|entries| {
@@ -216,8 +222,23 @@ pub fn load_mods() {
                 .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
                 .collect()
         })
-        .collect();
-    load_folders(folders, load_library, |event| match event {
+        .collect()
+}
+
+/// Balanced preparation reads the manifest of the requested Play
+/// configuration without loading the mods itself.
+pub fn has_native_mod_candidates() -> bool {
+    !native_mods_disabled() && mod_files().iter().any(|files| !files.is_empty())
+}
+
+/// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless
+/// `LARP_NO_MODS=1`. Returns whether a native load was attempted.
+pub fn load_mods() -> bool {
+    if native_mods_disabled() {
+        tracing::info!("mods: off (LARP_NO_MODS=1)");
+        return false;
+    }
+    load_folders(mod_files(), load_library, |event| match event {
         ModEvent::Loaded(dll) => {
             let name = file_stem(&dll);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
@@ -234,7 +255,7 @@ pub fn load_mods() {
             tracing::info!(mod_name = %name, path = %asi.display(), host = %host.display(), "mod left to its plugin host");
             eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
         }
-    });
+    })
 }
 
 #[cfg(test)]
@@ -281,5 +302,17 @@ mod tests {
             events,
             vec![ModEvent::Failed("m/ViceHook.dll".into(), 126), ModEvent::Loaded("m/x.asi".into())]
         );
+    }
+
+    #[test]
+    fn only_an_empty_mod_plan_can_rule_out_a_native_load_attempt() {
+        assert!(!load_folders(
+            vec![vec![], vec![]],
+            |_| unreachable!(),
+            |_| unreachable!()
+        ));
+        for result in [Ok(()), Err(126)] {
+            assert!(load_folders(vec![vec!["mods/example.dll".into()]], |_| result, |_| {}));
+        }
     }
 }
