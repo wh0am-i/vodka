@@ -29,4 +29,14 @@ The integration branch is `dev/upstream-integration`, based on v0.7.0 plus the p
 
 These are existing log observations for the cache-fix executable, not controlled timings for this integration. The two skip counters overlap and should not be added. The latest log reports 100,055 scoped manifest entries checked in 48 ms. The separate render-phase completion event reported 3 ms after finding the queue empty. Translation counts, fresh and rejected PSO counts, peak memory and frame pacing still need a comparable benchmark capture.
 
+## Stock v0.7.1 startup observation
+
+The player's 2026-12-14 startup log reported no warm-manifest entries for its current identity. The lookup ran in 47 ms. The available log ended without a matching startup-drain or render-phase cache summary. The displayed pipeline queue counted pipeline records and does not identify how many descriptions, shader translations or driver PSOs were rebuilt. The log does not establish whether a checkpoint was published during that run. Use the isolated A/A/B/A sequence in the manual plan to measure reuse.
+
+## Stock v0.7.2 and the new integration base
+
+The v0.7.1 launcher upgrade omitted 16 binding sidecars for four optimized compute shaders. Both installed executables and all 166 existing shader-pack files matched the official v0.7.2 ZIP. Added the 16 missing sidecars from that verified ZIP and checked all 182 packaged shader files by SHA-256. The official installation's executable and save data were outside the repair. The release also changes the shader-cache encoding to VSH5, so expect a first-run CPU translation pass and keep the existing caches. [v0.7.2 change notes](https://github.com/skuza-oss/vodka/blob/eeb86aeed707beb080e1be68b2aec411ac8d9cbd/CHANGELOG.md)
+
+The comparison with v0.7.2 favors retaining its cache formats, GPU synchronization changes, and several upstream implementations of the same fixes. The separate v0.7.2 integration branch carries forward the useful deltas without rewriting the older published integration or the approved PR #1314 branch. See the [source comparison](upstream-pr-audit.md#v072-integration-base).
+
 See [the PR audit](upstream-pr-audit.md), [the security review](security-review.md), and [the manual test plan](manual-test-plan.md) for decisions and validation evidence.

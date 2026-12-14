@@ -20,6 +20,12 @@ Use a Windows runner on the runtime host with read-only source and dependency in
 
 Use stock v0.7.1 as a separate reference with its own disposable cache. Record an initial run and subsequent warm runs for each build. Cache identities and pipeline preparation behavior can change across releases, so label the version and cache history in each capture.
 
+### PR #1314 follow-up
+
+For the stock v0.7.1 and `fix/pipeline-cache-v071` comparison, use one disposable cache per executable and one disposable data root per series. Keep native mods and external frame-generation modules absent, and vary only `LARP_MNK` through four launches in the order `1`, `1`, `0`, `1`. Let startup reach the first interactive frame and exit normally after each launch. Expect the candidate's second, third and fourth launches to find the same manifest identity and skip records whose driver blobs remain compatible. An absent or rejected blob can still require compilation. Stock v0.7.1 should be measured under the same settings and workload.
+
+Capture the manifest-load event, the pipeline queue drain and the `cache reuse` summaries from startup and render phases. Report shader hits and misses, manifest skips, driver blobs loaded, driver refusals, fresh PSOs and failed or pending writes separately. Avoid adding cumulative checkpoint counters together. Test the native-mod configuration in a separate series, where the candidate keeps the conservative identity.
+
 ## Rendering, frame pacing, and input
 
 After startup tests, record comparable steady-state passes along the same route. Capture frame times, P95/P99, average FPS, 1% lows, stutter frequency, available CPU/GPU utilization and peak memory. Keep capture tooling, graphics settings, frame generation and VRR state consistent. Compare repeated runs against the same baseline. Report absent instrumentation and any driver cache or thermal variation.

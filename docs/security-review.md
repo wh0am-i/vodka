@@ -8,6 +8,8 @@ The 2026-12-14 validation executed on the runtime host using WSL, an isolated ne
 
 The runtime host has the MSVC toolchain and Windows SDK. The Windows Sandbox client was unavailable during this checkpoint. The native build, Windows no-follow save open, DXIL DLL unload, exception dispatcher, view restoration and device tests still need an isolated Windows runner. The portable COM test verifies mock output release and the portable async test verifies the Rust queue logic. The save fixture used temporary synthetic files exclusively.
 
+A subsequent Windows LPAC probe used a disposable profile, zero capabilities and a separate output directory. Its synthetic canary distinguished ordinary AppContainer from LPAC, and the LPAC process was denied access to the production data, cache and installation roots. Cargo 1.98.1 aborted while initializing libcurl, before reading the workspace. Native `rustc` started in the same boundary. The Windows Sandbox optional feature was disabled at that checkpoint. Keep network access disabled for the eventual build and keep save and installation roots out of its mappings.
+
 Review the resolved dependency graph, build scripts, proc macros, linker configuration and executable fixture setup before a Cargo build. Keep repository inputs read-only in the runner, with a dedicated writable output and temp directory and no access to secrets, personal mounts or network during execution. PR refs were fetched as Git objects without checkout, submodule recursion or hooks. The integration commits use verified contributor attribution and no workflow changes are staged.
 
 ## Save protection
