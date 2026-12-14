@@ -636,7 +636,7 @@ impl State {
     /// The arena page of `address`, if it lies in the arena.
     fn page_of(&self, address: usize) -> Option<u32> {
         let off = address.checked_sub(self.base)?;
-        let page = (off / PAGE) as u32;
+        let page = u32::try_from(off / PAGE).ok()?;
         (page < self.pages).then_some(page)
     }
 
@@ -1845,6 +1845,19 @@ mod tests {
             t.release_used(PAGE as u64);
             assert_eq!(t.used(), 0);
         });
+    }
+
+    #[test]
+    fn page_lookup_rejects_addresses_outside_the_arena() {
+        let base = 2 * PAGE;
+        let arena = State::new(base, 2);
+        assert_eq!(arena.page_of(base - 1), None);
+        assert_eq!(arena.page_of(base), Some(0));
+        assert_eq!(arena.page_of(base + 2 * PAGE - 1), Some(1));
+        assert_eq!(arena.page_of(base + 2 * PAGE), None);
+        if let Ok(offset) = usize::try_from((u64::from(u32::MAX) + 1) * PAGE as u64) {
+            assert_eq!(arena.page_of(base + offset), None);
+        }
     }
 
     #[test]
