@@ -582,12 +582,9 @@ enum PriorityMode {
 
 impl PriorityMode {
     fn parse(asked: Option<&str>) -> Self {
-        match asked.map(str::trim) {
-            Some("0" | "normal" | "off" | "NORMAL" | "OFF") => Self::Normal,
-            Some(
-                "1" | "on" | "true" | "above" | "above_normal" | "always" | "ON" | "TRUE" | "ABOVE" | "ABOVE_NORMAL"
-                | "ALWAYS",
-            ) => Self::AboveNormal,
+        match asked.map(|value| value.trim().to_ascii_lowercase()).as_deref() {
+            Some("0" | "normal" | "off") => Self::Normal,
+            Some("1" | "on" | "true" | "above" | "above_normal" | "always") => Self::AboveNormal,
             _ => Self::Demand,
         }
     }
@@ -2491,15 +2488,15 @@ mod scheduler_tests {
 
     #[test]
     fn translator_priority_preserves_the_existing_normal_overrides() {
-        for asked in [None, Some("fast"), Some("Normal"), Some(""), Some("demand"), Some("auto")] {
+        for asked in [None, Some("fast"), Some(""), Some("demand"), Some("Auto")] {
             assert_eq!(priority_for(asked), 1);
             assert_eq!(PriorityMode::parse(asked), PriorityMode::Demand);
         }
-        for asked in ["normal", "NORMAL", " normal ", "0", "off", "OFF"] {
+        for asked in ["normal", "NORMAL", " Normal ", "0", "off", "Off"] {
             assert_eq!(priority_for(Some(asked)), 0);
             assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::Normal);
         }
-        for asked in ["1", "on", "true", "above", "above_normal", "always", " ABOVE "] {
+        for asked in ["1", "on", "true", "Above", "Above_Normal", "Always", " ABOVE "] {
             assert_eq!(priority_for(Some(asked)), 1);
             assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::AboveNormal);
         }
