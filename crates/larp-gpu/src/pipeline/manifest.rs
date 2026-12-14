@@ -536,20 +536,20 @@ fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> 
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let written = File::create(&tmp)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_data()
-        })
-        .and_then(|()| std::fs::rename(&tmp, path));
-    if written.is_err() {
+    let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}-{serial}.tmp", std::process::id()));
+    let mut file = File::options().write(true).create_new(true).open(&tmp)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_data());
+    drop(file);
+    let published = written.and_then(|()| std::fs::rename(&tmp, path));
+    if published.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    written
+    published
 }
 
 /// Best effort after the first successful publication. Keep this file and
@@ -1221,6 +1221,31 @@ mod tests {
         write_whole(&path, &empty)?;
         assert_eq!(std::fs::read(&path)?, empty);
         assert_eq!(std::fs::read_dir(&dir)?.count(), 1, "no temporary file left");
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn concurrent_publications_leave_one_complete_snapshot() -> io::Result<()> {
+        let dir = fixture("parallel-publication")?;
+        let id = [7; IDENTITY];
+        let path = manifest_path(&dir, &id);
+        let left = encode(&id, (0..128).map(|key| (name(key), name(200))).collect());
+        let right = encode(&id, vec![(name(3), name(4))]);
+        let ready = std::sync::Barrier::new(2);
+        let (left_result, right_result) = std::thread::scope(|scope| {
+            let left_writer = scope.spawn(|| {
+                ready.wait();
+                write_whole(&path, &left)
+            });
+            ready.wait();
+            let right_result = write_whole(&path, &right);
+            (left_writer.join().unwrap(), right_result)
+        });
+        assert!(left_result.is_ok() || right_result.is_ok());
+        let bytes = std::fs::read(&path)?;
+        assert!(bytes == left || bytes == right);
+        assert!(decode(&bytes, &id).is_ok());
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
         std::fs::remove_dir_all(dir)
     }
 
