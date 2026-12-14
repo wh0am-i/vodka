@@ -145,25 +145,22 @@ const FATAL: [i32; 6] = [
 /// to that handler alone: it may have refused an unwritable cache line.
 /// `monitorx`/`mwaitx` are wait hints, so a spin loop works with mwaitx as a yield.
 unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
-    // SAFETY: the system passes valid exception pointers. The faulting
-    // instruction's first byte was readable when the CPU fetched it, and
-    // with it the rest of its page; that it still is rests on the title
-    // not unmapping or protecting code another of its threads is running
-    // (as `console_insn::emulate`, which reads it first, rests on it).
+    // SAFETY: the system passes valid exception pointers.
     unsafe {
         let record = &*(*info).ExceptionRecord;
         let context = &mut *(*info).ContextRecord;
         if record.ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION {
             return false;
         }
-        let code = context.Rip as *const u8;
         // Only bytes inside the faulting instruction's page are read, by
         // every form below: the next page may not be mapped, and an
         // instruction the CPU refused may be one byte long.
         let room = 0x1000 - (context.Rip as usize & 0xfff);
         let mut bytes = [0u8; 32];
         let n = room.min(bytes.len());
-        std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
+        if !diagnostic_read(context.Rip as usize, &mut bytes[..n]) {
+            return false;
+        }
         match bytes[..n] {
             [0x0f, 0x01, 0xfa, ..] => {}
             [0x0f, 0x01, 0xfb, ..] => std::thread::yield_now(),
@@ -1200,6 +1197,18 @@ mod report_tests {
         assert_eq!(diagnostic_string(end - 4).as_deref(), Some("x"));
         assert!(diagnostic_string(end - 2).is_none());
         assert!(diagnostic_bytes::<4>(end - 2).is_none());
+
+        // An instruction page can become inaccessible before the fallback reads it.
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+        let mut ctx = AlignedContext(unsafe { std::mem::zeroed() });
+        ctx.0.Rip = end as u64;
+        let mut info = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: &mut ctx.0,
+        };
+        assert!(!unsafe { emulate_amd_only(&mut info) });
+        assert_eq!(ctx.0.Rip, end as u64);
 
         // The final word is readable but the next page is only reserved.
         // SAFETY: the last aligned word of the committed page.
