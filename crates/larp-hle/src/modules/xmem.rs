@@ -1167,19 +1167,19 @@ fn map_joined(
         && size + len <= VIEW_MOST
         && Arc::ptr_eq(&s.section, &slice.section)
         && s.index + size / PAGE == slice.index
+        && let Some((size, previous)) = lift(physical, at)
     {
         // Same section. Keep our reference and move its start back.
-        (base, len, slice.index) = (at, len + size, s.index);
-        lift(physical, at);
+        (base, len, slice.index) = (at, len + size, previous.index);
         joined += 1;
     }
-    if let Some((size, s)) = physical.views.get(&(base + len))
+    let end = base + len;
+    if let Some((size, s)) = physical.views.get(&end)
         && size + len <= VIEW_MOST
         && Arc::ptr_eq(&s.section, &slice.section)
         && s.index == slice.index + len / PAGE
+        && let Some((size, _)) = lift(physical, end)
     {
-        let size = *size;
-        lift(physical, base + len);
         len += size;
         joined += 1;
     }
@@ -1264,19 +1264,38 @@ fn joins(physical: &Physical, from: usize, to: usize) -> (usize, usize) {
 /// of a longer one: what it shows does not change, and the GPU side is
 /// told so (`larp_gpu::title_memory_view_again`: as for what stays of a
 /// view `unmap` cuts).
-fn lift(physical: &mut Physical, at: usize) {
-    let Some((size, _)) = physical.views.remove(&at) else {
-        return;
-    };
-    larp_gpu::title_memory_view_again(at, size);
-    // SAFETY: a view we mapped; it becomes a placeholder again.
-    let unmapped = larp_gpu::mapping_call(true, || unsafe {
-        UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, MEM_PRESERVE_PLACEHOLDER)
-    });
-    if unmapped != 0 {
-        physical.placeholders.one(at, size);
+fn lift(physical: &mut Physical, at: usize) -> Option<(usize, Slice)> {
+    let lifted = lift_view(physical, at, |size, slice| {
+        larp_gpu::title_memory_view_again(at, size);
+        // SAFETY: a view we mapped; success restores its placeholder.
+        let unmapped = larp_gpu::mapping_call(true, || unsafe {
+            UnmapViewOfFile2(
+                GetCurrentProcess(),
+                MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void },
+                MEM_PRESERVE_PLACEHOLDER,
+            )
+        });
+        if unmapped == 0 {
+            // The original mapping still owns the range. Restore its registration.
+            larp_gpu::title_memory_view(at, size, slice.section.0 as usize, (slice.index * PAGE) as u64);
+        }
+        unmapped != 0
+    })?;
+    larp_gpu::title_memory_view_call(false, lifted.0 / PAGE, physical.views.len());
+    Some(lifted)
+}
+
+fn lift_view(
+    physical: &mut Physical,
+    at: usize,
+    unmap: impl FnOnce(usize, &Slice) -> bool,
+) -> Option<(usize, Slice)> {
+    let (size, slice) = physical.views.get(&at)?;
+    if !unmap(*size, slice) {
+        return None;
     }
-    larp_gpu::title_memory_view_call(false, size / PAGE, physical.views.len());
+    physical.placeholders.one(at, *size);
+    physical.views.remove(&at)
 }
 
 /// Joins the placeholders `[base, base + len)` lies over into one of
@@ -1806,6 +1825,22 @@ mod joined_mapping_tests {
             false,
         ))
     });
+
+    #[test]
+    fn failed_lift_preserves_the_view_and_does_not_publish_a_placeholder() {
+        let mut physical = Physical::default();
+        let at = 11 * PAGE;
+        physical.views.insert(at, (2 * PAGE, Slice { section: Arc::clone(&SECTION), index: 17 }));
+        assert!(lift_view(&mut physical, at, |size, slice| {
+            assert_eq!((size, slice.index), (2 * PAGE, 17));
+            false
+        }).is_none());
+        assert_eq!(physical.views.get(&at).map(|(size, slice)| (*size, slice.index)), Some((2 * PAGE, 17)));
+        assert!(!physical.placeholders.exact(at, 2 * PAGE));
+        assert!(lift_view(&mut physical, at, |_, _| true).is_some());
+        assert!(!physical.views.contains_key(&at));
+        assert!(physical.placeholders.exact(at, 2 * PAGE));
+    }
 
     // Three old pages, two requested pages and three old pages. Simulate
     // the views left by the first attempt, then record each repair in pages.
