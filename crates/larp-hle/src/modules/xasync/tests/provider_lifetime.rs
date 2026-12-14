@@ -702,3 +702,78 @@ fn cancel_closes_admission_and_can_complete_reentrantly() {
     assert_eq!(XAsyncGetStatus(ptr, false), S_OK);
     assert!(call(ptr).is_none());
 }
+
+#[test]
+fn reentrant_cancel_waits_for_two_concurrent_work_callbacks() {
+    struct Probe {
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+        returns: AtomicUsize,
+        cancels: AtomicUsize,
+        cleanup: Mutex<Vec<usize>>,
+    }
+    extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+        // SAFETY: the worker owns the probe until both dispatchers have joined.
+        let (data, probe) = unsafe { (&*data, &*(*data).context.cast::<Probe>()) };
+        match op {
+            OP_DO_WORK => {
+                let _ = probe.entered.send(());
+                let _ = lock(&probe.release).recv();
+                probe.returns.fetch_add(1, Ordering::Relaxed);
+                return E_PENDING;
+            }
+            OP_CANCEL if probe.cancels.fetch_add(1, Ordering::Relaxed) == 0 => {
+                XAsyncCancel(data.block);
+                XAsyncComplete(data.block, E_ABORT, 0);
+            }
+            OP_CLEANUP => lock(&probe.cleanup).push(probe.returns.load(Ordering::Relaxed)),
+            _ => {}
+        }
+        S_OK
+    }
+
+    bounded(|| {
+        let (entered, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let probe = Probe {
+            entered,
+            release: Mutex::new(resume),
+            returns: AtomicUsize::default(),
+            cancels: AtomicUsize::default(),
+            cleanup: Mutex::default(),
+        };
+        let mut block = manual_block();
+        let ptr = &raw mut block;
+        let queue = block.queue as usize;
+        let context = std::ptr::from_ref(&probe).cast_mut().cast();
+        assert_eq!(XAsyncBegin(ptr, context, null(), null(), Some(provider)), S_OK);
+        assert_eq!(XAsyncSchedule(ptr, 0), S_OK);
+        assert_eq!(XAsyncSchedule(ptr, 0), S_OK);
+
+        std::thread::scope(|scope| {
+            let release = release;
+            let (sent, dispatched) = mpsc::channel();
+            for _ in 0..2 {
+                let sent = sent.clone();
+                scope.spawn(move || {
+                    let ran = XTaskQueueDispatch(queue as *const Queue, WORK, 0);
+                    let _ = sent.send(ran);
+                });
+            }
+            for _ in 0..2 {
+                ready.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            XAsyncCancel(ptr);
+            release.send(()).unwrap();
+            assert_eq!(dispatched.recv_timeout(Duration::from_secs(2)), Ok(true));
+            assert_eq!(XAsyncGetStatus(ptr, false), E_PENDING);
+            assert!(lock(&probe.cleanup).is_empty());
+            release.send(()).unwrap();
+            assert_eq!(dispatched.recv_timeout(Duration::from_secs(2)), Ok(true));
+            assert_eq!(XAsyncGetStatus(ptr, false), E_ABORT);
+            assert_eq!(probe.cancels.load(Ordering::Relaxed), 1);
+            assert_eq!(*lock(&probe.cleanup), [2]);
+        });
+        XTaskQueueCloseHandle(block.queue);
+    });
+}

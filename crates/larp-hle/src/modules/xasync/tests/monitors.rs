@@ -17,6 +17,54 @@ fn bounded(check: fn()) {
 extern "system" fn noop(_: *mut c_void, _: bool) {}
 
 #[test]
+fn synchronous_termination_waits_for_a_monitor_after_immediate_work() {
+    struct Probe {
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    extern "system" fn monitor(context: *mut c_void, _: *const Queue, _: u32) {
+        // SAFETY: the scoped submitter ends before the probe is dropped.
+        let probe = unsafe { &*context.cast::<Probe>() };
+        let _ = probe.entered.send(());
+        let _ = lock(&probe.release).recv();
+    }
+
+    bounded(|| {
+        let queue = Queue::new([Port::new(Mode::Immediate), Port::new(Mode::Immediate)]);
+        let handle = Arc::as_ptr(&queue);
+        let address = handle as usize;
+        let (entered, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let probe = Probe { entered, release: Mutex::new(resume) };
+        let context = std::ptr::from_ref(&probe).cast_mut().cast();
+        let mut token = 0;
+        assert_eq!(XTaskQueueRegisterMonitor(handle, context, Some(monitor), &mut token), S_OK);
+
+        std::thread::scope(|scope| {
+            let release = release;
+            let submitter = scope.spawn(move || {
+                XTaskQueueSubmitDelayedCallback(address as *const Queue, WORK, 0, null_mut(), Some(noop))
+            });
+            ready.recv_timeout(Duration::from_secs(2)).unwrap();
+            let terminator = scope.spawn(move || {
+                XTaskQueueTerminate(address as *const Queue, true, null_mut(), None)
+            });
+            let (term, _) = queue.accounting.term_cv
+                .wait_timeout_while(lock(&queue.accounting.term), Duration::from_secs(2), |t| !t.terminated)
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(term.terminated);
+            assert_eq!(term.outstanding, 1);
+            assert!(!terminator.is_finished());
+            drop(term);
+            release.send(()).unwrap();
+            assert_eq!(submitter.join().unwrap(), S_OK);
+            assert_eq!(terminator.join().unwrap(), S_OK);
+        });
+        XTaskQueueUnregisterMonitor(handle, token);
+    });
+}
+
+#[test]
 fn immediate_task_can_start_termination_before_monitor_snapshot() {
     extern "system" fn terminate(context: *mut c_void, _: bool) {
         XTaskQueueTerminate(context.cast(), false, null_mut(), None);
