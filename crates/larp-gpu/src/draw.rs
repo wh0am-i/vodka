@@ -1255,6 +1255,12 @@ struct SingleSlots {
 }
 
 #[derive(Clone, Copy)]
+enum SingleBatch {
+    Singles,
+    Bundle,
+}
+
+#[derive(Clone, Copy)]
 struct PromotedTableSlot {
     slot: u32,
     bias: u32,
@@ -8163,7 +8169,7 @@ impl State {
                 }
             }
         }
-        let slot = self.single(heap_key, host)?;
+        let (slot, batch) = self.take_single(heap_key, host)?;
         let made = if is_raw_uav {
             host.make_held_raw_uav(slot, &view)
         } else {
@@ -8172,9 +8178,7 @@ impl State {
         let resource = match made {
             Ok(resource) => resource,
             Err(_) => {
-                if self.singles.heap == heap_key && self.singles.remaining.start == slot + 1 {
-                    self.singles.remaining.start = slot;
-                }
+                self.return_single(heap_key, slot, batch);
                 return None;
             }
         };
@@ -9659,13 +9663,12 @@ impl State {
     /// Ok(None) means no slot is free. An upload refusal leaves the
     /// unpublished slot available to the next entry in this same list.
     fn held_view(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap, view: &View) -> Lookup<u32> {
-        let Some(index) = self.single(heap_key, host) else { return Ok(None) };
+        let Some((index, batch)) = self.take_single(heap_key, host) else { return Ok(None) };
         match host.make_held(index, view) {
             Ok(Some(resource)) => self.held.push(HeldResource(resource)),
             Ok(None) => {}
             Err(error) => {
-                debug_assert_eq!(self.singles.remaining.start, index + 1);
-                self.singles.remaining.start = index;
+                self.return_single(heap_key, index, batch);
                 return Err(error);
             }
         }
@@ -9725,18 +9728,41 @@ impl State {
     /// for this list, taken [`SINGLES_AT_ONCE`] at a time and held with the
     /// list's other dynamic slots until its submission has run.
     fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
+        self.take_single(heap_key, host).map(|(index, _)| index)
+    }
+
+    fn take_batched_single(&mut self, heap_key: usize) -> Option<(u32, SingleBatch)> {
         if let Some(index) = self.singles.take(heap_key) {
-            return Some(index);
+            return Some((index, SingleBatch::Singles));
         }
-        if let Some(index) = self.bundle_slots.run(heap_key, 1) {
-            return Some(index);
+        self.bundle_slots.run(heap_key, 1).map(|index| (index, SingleBatch::Bundle))
+    }
+
+    fn take_single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<(u32, SingleBatch)> {
+        if let Some(slot) = self.take_batched_single(heap_key) {
+            return Some(slot);
         }
         let (first, n) = host.dynamic_batch(1, SINGLES_AT_ONCE)?;
         self.dynamic.push((heap_key, first, n));
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_SINGLES, u64::from(n));
         self.singles = SingleSlots { heap: heap_key, remaining: first + 1..first + n };
-        Some(first)
+        Some((first, SingleBatch::Singles))
+    }
+
+    /// Only the most recent unpublished single can be returned. Adjacent
+    /// batches can have the same cursor, so use the recorded source.
+    #[cold]
+    fn return_single(&mut self, heap_key: usize, index: u32, batch: SingleBatch) {
+        let slots = match batch {
+            SingleBatch::Singles => &mut self.singles,
+            SingleBatch::Bundle => &mut self.bundle_slots,
+        };
+        let last = slots.heap == heap_key && slots.remaining.start.checked_sub(1) == Some(index);
+        debug_assert!(last);
+        if last {
+            slots.remaining.start = index;
+        }
     }
 
     /// The first draws, at debug level: what they bind and read
@@ -11895,6 +11921,26 @@ mod tests {
         }).unwrap();
         assert_eq!(state.byte_views[&(7, [2; 4], 0)], 12);
         assert_eq!(state.singles.take(7), Some(13));
+    }
+
+    #[test]
+    fn refused_single_returns_to_the_source_even_when_batch_cursors_match() {
+        let mut state = State::default();
+        state.singles = SingleSlots { heap: 7, remaining: 13..13 };
+        state.bundle_slots = SingleSlots { heap: 7, remaining: 12..13 };
+        let (slot, batch) = state.take_batched_single(7).unwrap();
+        assert_eq!(slot, 12);
+        assert_eq!(state.singles.remaining.start, state.bundle_slots.remaining.start);
+        state.return_single(7, slot, batch);
+        assert_eq!(state.singles.remaining, 13..13);
+        assert_eq!(state.bundle_slots.remaining, 12..13);
+
+        state.singles = SingleSlots { heap: 7, remaining: 13..14 };
+        let (slot, batch) = state.take_batched_single(7).unwrap();
+        assert_eq!(slot, 13);
+        state.return_single(7, slot, batch);
+        assert_eq!(state.singles.remaining, 13..14);
+        assert_eq!(state.bundle_slots.remaining, 12..13);
     }
 
     #[test]
