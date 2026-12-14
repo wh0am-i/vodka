@@ -3,13 +3,17 @@
 //! container hash we compute (`container::hash`).
 //!
 //! The DLL is found at `LARP_DXIL` if set, else the newest Windows SDK's
-//! `bin\<version>\x64\dxil.dll`, else wherever `LoadLibrary` finds it.
+//! `bin\<version>\x64\dxil.dll`, else the executable directory or System32.
 
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 
 type Hresult = i32;
 
@@ -65,7 +69,7 @@ impl Drop for Module {
     fn drop(&mut self) {
         match self {
             Self::Library(handle) => {
-                // SAFETY: we own the reference returned by LoadLibraryW.
+                // SAFETY: we own the reference returned by LoadLibraryExW.
                 unsafe { FreeLibrary(*handle) };
             }
             #[cfg(test)]
@@ -161,19 +165,34 @@ impl Validator {
         versions.pop()
     }
 
-    /// Loads `path`'s validator (or `dxil.dll` from the DLL search path).
+    /// Loads an explicitly selected validator or searches the executable directory and System32.
     pub fn load(path: Option<&std::path::Path>) -> Result<Self, String> {
-        let name: Vec<u16> = path
-            .map_or_else(|| "dxil.dll".into(), |p| p.as_os_str().to_owned())
-            .to_string_lossy()
-            .encode_utf16()
-            .chain([0])
-            .collect();
+        let (mut name, search): (Vec<u16>, _) = if let Some(path) = path {
+            if !path.is_absolute() {
+                return Err("LARP_DXIL must select a validator by absolute path".into());
+            }
+            (
+                path.as_os_str().encode_wide().collect(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        } else {
+            (
+                "dxil.dll".encode_utf16().collect(),
+                LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if name.contains(&0) {
+            return Err("DXIL validator path contains an embedded NUL".into());
+        }
+        name.push(0);
         // SAFETY: plain Win32 calls with a NUL-terminated name.
         unsafe {
-            let module = LoadLibraryW(name.as_ptr());
+            let module = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), search);
             if module.is_null() {
-                return Err(format!("cannot load {}", String::from_utf16_lossy(&name)));
+                return Err(format!(
+                    "cannot load {}",
+                    String::from_utf16_lossy(&name[..name.len() - 1])
+                ));
             }
             let library = Module::Library(module);
             let create = GetProcAddress(module, c"DxcCreateInstance".as_ptr().cast())
@@ -277,6 +296,20 @@ unsafe fn error_text(blob: &ComRef) -> String {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn explicit_validator_paths_must_be_absolute_and_nul_free() {
+        let relative = std::path::Path::new("dxil.dll");
+        let nul = std::path::Path::new("C:\\fixture\\dxil.dll\0");
+        assert_eq!(
+            Validator::load(Some(relative)).err().as_deref(),
+            Some("LARP_DXIL must select a validator by absolute path")
+        );
+        assert_eq!(
+            Validator::load(Some(nul)).err().as_deref(),
+            Some("DXIL validator path contains an embedded NUL")
+        );
+    }
 
     #[derive(Default)]
     struct Case {
