@@ -980,6 +980,26 @@ mod tests {
     }
 
     #[test]
+    fn module_bytes_detect_equal_length_changes_with_unchanged_timestamp() -> io::Result<()> {
+        let dir = fixture("module-digest")?;
+        let path = dir.join("module.test");
+        std::fs::write(&path, b"abcd")?;
+        let original = module_bytes(&path)?;
+        let modified = path.metadata()?.modified()?;
+
+        std::fs::write(&path, b"abce")?;
+        File::options().write(true).open(&path)?.set_modified(modified)?;
+        let metadata = path.metadata()?;
+        assert_eq!(metadata.len(), 4);
+        assert_eq!(metadata.modified()?, modified);
+        assert_ne!(module_bytes(&path)?, original);
+
+        std::fs::write(&path, b"abcd")?;
+        assert_eq!(module_bytes(&path)?, original);
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn shared_blob_directory_keeps_both_identities_across_a_b_a() -> io::Result<()> {
         let dir = fixture("shared")?;
         let identity = |mods: &str| {
@@ -1166,6 +1186,12 @@ mod tests {
         }
         assert!(old(93).is_dir());
         assert!(untouched.iter().all(|path| path.is_file()));
+
+        // A later checkpoint from this process must not evict another identity.
+        std::fs::write(old(50), encode(&[50; IDENTITY], vec![]))?;
+        state(&loaded).dirty = true;
+        assert_eq!(flush_loaded(&loaded).unwrap()?, 0);
+        assert!(old(4).is_file());
         std::fs::remove_dir_all(dir)
     }
 
