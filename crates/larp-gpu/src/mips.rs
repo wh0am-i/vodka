@@ -2219,7 +2219,51 @@ struct Store {
     limit: u64,
 }
 
+#[test]
+fn dropped_mips_share_only_matching_retirement_points() {
+    let mut store = Store::default();
+    for _ in 0..1024 {
+        store.note_drop(7, 10, 64);
+    }
+    store.note_drop(8, 10, 32);
+    store.note_drop(8, 11, 16);
+    assert_eq!(store.going.len(), 3);
+    store.note_drop(8, 11, u64::MAX);
+    assert_eq!(store.going.len(), 4);
+    assert_eq!(store.pending_bytes(), u64::MAX);
+    assert_eq!(store.going.pop_back(), Some((8, 11, u64::MAX)));
+
+    let mut stalled = Store { going: store.going.clone(), ..Store::default() };
+    stalled.retire_drops(6, 14);
+    assert_eq!(stalled.pending_bytes(), 65584);
+
+    for (finished, frame, expected) in [(8, 12, 65584), (8, 13, 16), (8, 14, 0)] {
+        store.retire_drops(finished, frame);
+        assert_eq!(store.pending_bytes(), expected);
+    }
+}
+
 impl Store {
+    fn retire_drops(&mut self, finished: u64, frame: u64) {
+        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+    }
+
+    fn pending_bytes(&self) -> u64 {
+        self.going.iter().fold(0u64, |sum, entry| sum.saturating_add(entry.2))
+    }
+
+    // trim only needs the total bytes for each retirement point.
+    fn note_drop(&mut self, started: u64, frame: u64, bytes: u64) {
+        if let Some((last, at, total)) = self.going.back_mut()
+            && *last == started && *at == frame
+            && let Some(sum) = total.checked_add(bytes)
+        {
+            *total = sum;
+            return;
+        }
+        self.going.push_back((started, frame, bytes));
+    }
+
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
@@ -2308,7 +2352,7 @@ impl Store {
         }
         self.looked = Some(frame);
         let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        self.retire_drops(finished, frame);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
@@ -2317,16 +2361,16 @@ impl Store {
         };
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
+        let going = self.pending_bytes();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
+        let mut free = heaps.saturating_sub(taken).saturating_add(going);
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+            free = free.saturating_add(bytes);
         }
     }
 
@@ -2371,7 +2415,7 @@ impl Store {
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        self.note_drop(crate::host::started(), frame, s.bytes);
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
