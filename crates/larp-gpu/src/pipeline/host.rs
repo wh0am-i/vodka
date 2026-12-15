@@ -878,8 +878,6 @@ pub(crate) struct HostPipeline {
     pub(crate) pso_unk: Option<windows::core::IUnknown>,
     pub(crate) root_unk: Option<windows::core::IUnknown>,
     /// Vertex, then pixel stage, or the compute stage.
-    /// At least one stage needs the descriptor list or promoted table context.
-    pub(crate) uses_lists: bool,
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
@@ -1486,13 +1484,6 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let uses_lists = bound.iter().any(|s| {
-            s.plan.lists
-                || !s.promoted_table_srvs.is_empty()
-                || s.promoted_bundle.is_some()
-                || !s.promoted_table_uavs.is_empty()
-                || s.promoted_uav_bundle.is_some()
-        });
         let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
         let zero_gs_rect = compute.is_none()
             && mesh.is_none()
@@ -1640,7 +1631,6 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
-                uses_lists,
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -1708,7 +1698,6 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
-                uses_lists,
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -1857,7 +1846,6 @@ impl HostPipeline {
             root,
             pso_unk,
             root_unk,
-            uses_lists,
             stages: bound,
             name: format!("{shaders:?}").into(),
             slots: if zero_gs_rect { 0 } else { g.slots() },
