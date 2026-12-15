@@ -160,3 +160,21 @@ The base is the local merge base with the sampled upstream main. For six shallow
 | [#2454](https://github.com/skuza-oss/vodka/pull/2454) | Anon0ne | Open | `6e7afbf332563695fe0311307ccf65f9ba60667f` | `bd9b7c28d36625fc541f960445a4099ea6f001ff` | [1](https://github.com/skuza-oss/vodka/pull/2454/files) |
 | [#2455](https://github.com/skuza-oss/vodka/pull/2455) | hodenbaer | Draft | `cbdf8a67e0bbf78e88818b2ccba3977320ae8b33` | `bd9b7c28d36625fc541f960445a4099ea6f001ff` | [1](https://github.com/skuza-oss/vodka/pull/2455/files) |
 | [#2460](https://github.com/skuza-oss/vodka/pull/2460) | hodenbaer | Draft | `4163ed93dc057537068113b6f6e4a2cbb46b6579` | `bd9b7c28d36625fc541f960445a4099ea6f001ff` | [3](https://github.com/skuza-oss/vodka/pull/2460/files) |
+
+## December 15 additions
+
+The base below is the target branch snapshot reported by the PR API. The file counts exclude inherited upstream commits. See the [source review](upstream-pr-audit.md#december-15-rendering-and-streaming-review).
+
+| PR | Author | State | Pinned head | Reported base | Files |
+| --- | --- | --- | --- | --- | ---: |
+| [#1123](https://github.com/skuza-oss/vodka/pull/1123) | Jaerin | Closed | `d42d76ff9bd64ebdc77dafb983a54eb665ed37a7` | `ad61e45734ef790fe2de3f16e425eb566e48fc2d` | [2](https://github.com/skuza-oss/vodka/pull/1123/files) |
+| [#1285](https://github.com/skuza-oss/vodka/pull/1285) | PoolBoyVI | Closed | `f9b352b312e650817993c1ada54fb5f88e807076` | `ad61e45734ef790fe2de3f16e425eb566e48fc2d` | [4](https://github.com/skuza-oss/vodka/pull/1285/files) |
+| [#1993](https://github.com/skuza-oss/vodka/pull/1993) | TimxSan | Open | `d36d2043cb65fe2b5bb0f01e51fd32a07a9a4c02` | `bd9b7c28d36625fc541f960445a4099ea6f001ff` | [4](https://github.com/skuza-oss/vodka/pull/1993/files) |
+| [#2469](https://github.com/skuza-oss/vodka/pull/2469) | hodenbaer | Draft | `e2ed869bce47aaefc15eda09e483acd80270bded` | `bd9b7c28d36625fc541f960445a4099ea6f001ff` | [1](https://github.com/skuza-oss/vodka/pull/2469/files) |
+| [#2473](https://github.com/skuza-oss/vodka/pull/2473) | hodenbaer | Draft | `aaffb42300ec420b2c208477cb8f84529f8104c9` | `bd9b7c28d36625fc541f960445a4099ea6f001ff` | [1](https://github.com/skuza-oss/vodka/pull/2473/files) |
+| [#2478](https://github.com/skuza-oss/vodka/pull/2478) | hodenbaer | Draft | `ec2d7b2e848df07f925a247e95276e570c42fc07` | `bd9b7c28d36625fc541f960445a4099ea6f001ff` | [1](https://github.com/skuza-oss/vodka/pull/2478/files) |
+| [#2509](https://github.com/skuza-oss/vodka/pull/2509) | Agellar | Draft | `cd4a4030c0fd9065dbba7f4dc5591f5177123287` | `bd9b7c28d36625fc541f960445a4099ea6f001ff` | [1](https://github.com/skuza-oss/vodka/pull/2509/files) |
+| [#2538](https://github.com/skuza-oss/vodka/pull/2538) | ExMoha | Open | `8ba14fc85356a99f166897954040b6adfd8b32b6` | `bd9b7c28d36625fc541f960445a4099ea6f001ff` | [1](https://github.com/skuza-oss/vodka/pull/2538/files) |
+| [#2539](https://github.com/skuza-oss/vodka/pull/2539) | ExMoha | Open | `790699cc141af53a66d4e554c4da31c70d8bee53` | `bd9b7c28d36625fc541f960445a4099ea6f001ff` | [9](https://github.com/skuza-oss/vodka/pull/2539/files) |
+| [#2552](https://github.com/skuza-oss/vodka/pull/2552) | sanleesam | Open | `2fdb35e3dbddd8398d70dfe9212669b8121c26ea` | `bd9b7c28d36625fc541f960445a4099ea6f001ff` | [1](https://github.com/skuza-oss/vodka/pull/2552/files) |
+| [#2554](https://github.com/skuza-oss/vodka/pull/2554) | faisalkindi | Open | `d840206de3e0d1b06ed7bcffe219e7712089e0f4` | `bd9b7c28d36625fc541f960445a4099ea6f001ff` | [2](https://github.com/skuza-oss/vodka/pull/2554/files) |
