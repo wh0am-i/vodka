@@ -117,3 +117,29 @@ After reconnection, the retained integration release build completed with SHA-25
 The v0.7.2-to-v0.7.3 source comparison still supports reuse of compatible VSH5 translations and matching PSOs. The two NVIDIA sun-tile compute shaders use the new unpromoted binding layout, and stricter sidecar checks can change which replacements are accepted. The available v0.7.2 test evidence is source and synthetic validation. The recovered Play logs do not establish a measured official v0.7.2 migration rate.
 
 The independent cache candidate passed 964 GPU library tests, four source cache-compatibility guards and 78 CLI tests in Windows Sandbox. The GPU and CLI suites had 39 and one ignored tests, respectively. The compatibility run excluded the shipped-pack check. The successful cases cover mod-free identity reuse, incomplete native-mod discovery, manifest rejection and concurrent checkpoints. No cache-candidate release binary or manual hardware performance comparison is part of these results. All four development commits were published and verified on GitHub under `wh0am-i` as author and committer. The original #1314 remains open in Draft at the attribution-corrected head. [Cache development branch](https://github.com/wh0am-i/vodka/tree/fix/pipeline-cache-v073)
+
+## December 14 expanded integration
+
+The latest stable release remains v0.7.3. Upstream `main` was `bd9b7c28d36625fc541f960445a4099ea6f001ff`, one funding-file commit beyond the release. The previous clean release, integration and cache results were recovered. The expanded candidate `ecc157211168c7f58e2566e5ef93bf9436577e11` extends the existing integration by ten focused commits.
+
+The open-PR inventory returned 636 PRs. The requested references and later additions yielded 107 pinned heads. Against the older saved inventory, 20 had the same head, 27 had changed and 60 had no earlier match. GitHub's changed-file list provided the scope for six heads with no merge base in the shallow checkout. The first comparison found no upstream runtime diff after v0.7.3. An additional fetch captured #2374's new head and bounded-backoff revision during the source review.
+
+### Native frame pacing observations
+
+The official v0.7.3 launch selected eight deferred-list translators with the demand-priority and largest-first scheduling policies. It also selected eight pipeline workers, consistent with the installed-memory limit in the automatic policy. The policy checks available physical memory before admission and both physical and commit headroom while work is in flight. An explicit worker override bypasses the initial automatic caps. `LARP_PIPELINE_RECOVERY=1` can admit reserve workers after sustained headroom using the release's two-second recovery window.
+
+In a single already-recorded session, the interval from 18:44:06 to 19:20:00 local time contained 1,516 logged hitches. All had `pso_wait_ms=0`, and 1,514 had no PSO being made. Among these threshold-selected events, median frame interval was 70.6 ms, median preparation was 21.6 ms and deferred translation wait was 22.2 ms median and 37.7 ms P95. These statistics describe logged slow frames. They do not estimate the full frame distribution, reproduce a matched route, or establish the effect of increasing thread priority. [Stuttering observations and discussion](https://github.com/skuza-oss/vodka/issues/2301)
+
+The candidate includes source-credit-preserving mixed-case parsing from #2352. It retains the automatic priority policy. The existing modes `demand` and `above` allow a same-executable comparison. The #2050 counters make it possible to distinguish cumulative worker time spent reading blobs, creating PSOs with blobs, and creating without blobs from the measured startup wall time. Production and candidate execution remain separate from the Sandbox.
+
+### Expanded candidate validation
+
+The expanded runtime passed 1,935 library tests with 53 ignored on Windows MSVC, compared with 1,921 passed and 52 ignored for the official source. The CLI suite completed successfully. The library regressions exercised the descriptor rollback and equal cursor case from #2453, the GPU allocator lease, oversized DirectStorage buffers and priority overrides. The runner used the same reviewed Rust, SDK and vendor inputs in an offline Windows Sandbox.
+
+The initial package check passed the four source guards but could not start Windows PowerShell from the minimal runner PATH. The test-only follow-up `23511bc286dab4f1cc9db089f0b787b49dd08034` passes the absolute SystemRoot PowerShell path to the child process. The rerun in the same guest passed all five checks, including SHA-256 comparison of the 182 shipped replacement files from the verified release archive. The production source is identical to the library and CLI candidate.
+
+The release build started at `23511bc2`. The physical test host became unreachable over the configured SSH connection before an exit code or executable hash could be collected. Recover the existing release log and artifact from its dedicated output before allocating another guest. No new candidate was deployed, and no gameplay was started or measured in the expanded validation.
+
+### Next isolated validation batch
+
+Local branch `dev/v073-next-validation` carries two independent changes above `23511bc2`. Commit `d85c4b608cd61eb0e8ed50c89b919419eb013d4e` carries the upstream #2127 startup progress correction and deterministic early-completion test. Commit `56683c0ae53e80f5bc37d2b9987764e963f88c93` carries #2037's XMA packet and lookahead changes and comparative tests. Both retain their original authors and have passed source-level patch checks. Native regression execution is pending.
